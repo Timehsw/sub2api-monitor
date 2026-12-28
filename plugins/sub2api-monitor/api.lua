@@ -466,30 +466,157 @@ local function request_authed_json(group, cfg, auth_cache, path, cb, retried)
   end)
 end
 
---- 从 Sub2API 上游账号对象提取用量窗口摘要文字
-local function extract_window_summary(acc)
-  local parts = {}
+local function local_utc_offset()
+  local now = os.time()
+  local utc = os.date("!*t", now)
+  utc.isdst = false
+  local loc = os.date("*t", now)
+  loc.isdst = false
+  return os.time(loc) - os.time(utc)
+end
+
+--- 解析 RFC3339 时间字符串或 Unix 秒时间戳为 Unix 秒；失败返回 nil
+local function parse_timestamp(raw)
+  if type(raw) == "number" and raw == raw and raw > 0 and raw < math.huge then
+    -- 兼容毫秒时间戳
+    if raw > 1e12 then
+      return math.floor(raw / 1000)
+    end
+    return math.floor(raw)
+  end
+  if type(raw) ~= "string" or raw == "" then
+    return nil
+  end
+  local num = tonumber(raw)
+  if num and num > 0 then
+    if num > 1e12 then
+      return math.floor(num / 1000)
+    end
+    return math.floor(num)
+  end
+  local y, mo, d, h, mi, s, rest = raw:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[Tt ](%d%d):(%d%d):(%d%d)(.*)$")
+  if not y then
+    return nil
+  end
+  local tz_offset = 0
+  local tail = (rest or ""):gsub("^%.%d+", "")
+  if tail == "" or tail == "Z" or tail == "z" then
+    tz_offset = 0
+  else
+    local sign, tzh, tzm = tail:match("^([+-])(%d%d):?(%d%d)$")
+    if not sign then
+      return nil
+    end
+    tz_offset = (tonumber(tzh) * 3600 + tonumber(tzm) * 60) * (sign == "+" and 1 or -1)
+  end
+  local ok, fake_local = pcall(os.time, {
+    year = tonumber(y),
+    month = tonumber(mo),
+    day = tonumber(d),
+    hour = tonumber(h),
+    min = tonumber(mi),
+    sec = tonumber(s),
+    isdst = false,
+  })
+  if not ok or type(fake_local) ~= "number" then
+    return nil
+  end
+  return fake_local + local_utc_offset() - tz_offset
+end
+
+local function clamp_percent(v)
+  local n = tonumber(v) or 0
+  if n < 0 then return 0 end
+  if n > 100 then return 100 end
+  return n
+end
+
+--- 复刻 Sub2API buildCodexUsageProgressFromExtra（纯读数据库缓存 extra，0 上游探测）
+local function build_window_from_extra(extra, win, now_ts, updated_at)
+  local used_key, reset_after_key, reset_at_key
+  if win == "5h" then
+    used_key = "codex_5h_used_percent"
+    reset_after_key = "codex_5h_reset_after_seconds"
+    reset_at_key = "codex_5h_reset_at"
+  elseif win == "7d" then
+    used_key = "codex_7d_used_percent"
+    reset_after_key = "codex_7d_reset_after_seconds"
+    reset_at_key = "codex_7d_reset_at"
+  else
+    return nil
+  end
+
+  local raw_used = extra[used_key]
+  if raw_used == nil and win == "7d" and extra["passive_usage_7d_utilization"] ~= nil then
+    -- 兼容 Anthropic 被动缓存（0-1 小数）
+    local u = tonumber(extra["passive_usage_7d_utilization"])
+    if u then
+      raw_used = u <= 1 and (u * 100) or u
+      reset_at_key = "passive_usage_7d_reset"
+    end
+  end
+  if raw_used == nil then
+    return nil
+  end
+
+  local used_num = tonumber(raw_used)
+  if not used_num or used_num ~= used_num then
+    return nil
+  end
+  local used = clamp_percent(used_num)
+  local reset_at = parse_timestamp(extra[reset_at_key])
+  if not reset_at then
+    local after_sec = tonumber(extra[reset_after_key])
+    if after_sec and after_sec > 0 then
+      local base = updated_at or now_ts
+      reset_at = math.floor(base + after_sec)
+    end
+  end
+
+  local remaining_sec = nil
+  local reset_done = false
+  if reset_at then
+    if now_ts >= reset_at then
+      -- 窗口已过期，按 Sub2API 规则自动归零视为已重置
+      used = 0
+      remaining_sec = 0
+      reset_done = true
+    else
+      remaining_sec = reset_at - now_ts
+    end
+  end
+
+  return {
+    used_percent = used,
+    remaining_percent = 100 - used,
+    reset_at = reset_at,
+    remaining_seconds = remaining_sec,
+    reset_done = reset_done,
+  }
+end
+
+local function extract_passive_windows(acc, now_ts)
   local extra = type(acc.extra) == "table" and acc.extra or {}
+  local updated_at = parse_timestamp(extra.codex_usage_updated_at)
+    or parse_timestamp(extra.passive_usage_sampled_at)
+  local five_hour = build_window_from_extra(extra, "5h", now_ts, updated_at)
+  local seven_day = build_window_from_extra(extra, "7d", now_ts, updated_at)
+  local credits = tonumber(extra.reset_credits or extra.credits or acc.reset_credits)
+  if credits and credits <= 0 then
+    credits = nil
+  end
+  return five_hour, seven_day, updated_at, credits
+end
 
-  -- 尝试读取常见的 5h / 7d 用量字段
-  local u5 = acc.window_5h_percent or acc.usage_5h_percent or extra.window_5h_percent or extra.five_hour_utilization
-  local u7 = acc.window_7d_percent or acc.usage_7d_percent or extra.window_7d_percent or extra.seven_day_utilization
-  if type(acc.usage_window) == "table" then
-    u5 = u5 or acc.usage_window.five_hour or acc.usage_window.h5 or acc.usage_window.percent_5h
-    u7 = u7 or acc.usage_window.seven_day or acc.usage_window.d7 or acc.usage_window.percent_7d
+--- 从 Sub2API 上游账号对象提取简要窗口摘要文字（用于旧兼容与提示）
+local function format_window_brief(five_hour, seven_day, acc)
+  local parts = {}
+  if five_hour then
+    parts[#parts + 1] = string.format("5h 剩%.0f%%", five_hour.remaining_percent)
   end
-  if type(u5) == "number" then
-    parts[#parts + 1] = string.format("5h %.0f%%", u5 <= 1 and u5 * 100 or u5)
+  if seven_day then
+    parts[#parts + 1] = string.format("7d 剩%.0f%%", seven_day.remaining_percent)
   end
-  if type(u7) == "number" then
-    parts[#parts + 1] = string.format("7d %.0f%%", u7 <= 1 and u7 * 100 or u7)
-  end
-
-  local credits = acc.reset_credits or extra.reset_credits or extra.credits
-  if type(credits) == "number" and credits > 0 then
-    parts[#parts + 1] = string.format("重置 %.0f", credits)
-  end
-
   if #parts == 0 then
     local cur = to_num(acc.current_concurrency, 0)
     local cap = to_num(acc.concurrency, 0)
@@ -499,7 +626,6 @@ local function extract_window_summary(acc)
       parts[#parts + 1] = acc.error_message
     end
   end
-
   return table.concat(parts, " · ")
 end
 
@@ -522,7 +648,55 @@ local function normalize_account_status(acc)
   return "unknown", 6
 end
 
-local function normalize_accounts_response(data)
+local function is_oauth_account(item)
+  return tostring(item.account_type or ""):lower() == "oauth"
+end
+
+local function select_focus_account(list, focus_account_id)
+  local target_id = tonumber(focus_account_id) or 0
+  target_id = math.floor(target_id)
+  if target_id > 0 then
+    for i = 1, #list do
+      if tonumber(list[i].id) == target_id then
+        return list[i], nil
+      end
+    end
+    return nil, target_id
+  end
+
+  -- target_id == 0：自动选择主力账号
+  -- 1. 启用中 + 有 5h/7d 缓存窗口的 OAuth 账号
+  for i = 1, #list do
+    local a = list[i]
+    if a.status_key == "normal" and is_oauth_account(a) and (a.five_hour or a.seven_day) then
+      return a, nil
+    end
+  end
+  -- 2. 启用中的 OAuth 账号
+  for i = 1, #list do
+    local a = list[i]
+    if a.status_key == "normal" and is_oauth_account(a) then
+      return a, nil
+    end
+  end
+  -- 3. 任意有 5h/7d 缓存窗口的非停用账号
+  for i = 1, #list do
+    local a = list[i]
+    if a.status_key ~= "disabled" and (a.five_hour or a.seven_day) then
+      return a, nil
+    end
+  end
+  -- 4. 首个非停用账号
+  for i = 1, #list do
+    if list[i].status_key ~= "disabled" then
+      return list[i], nil
+    end
+  end
+  return list[1], nil
+end
+
+local function normalize_accounts_response(data, focus_account_id, now_ts)
+  now_ts = now_ts or os.time()
   local items
   if type(data) == "table" then
     if type(data.items) == "table" then
@@ -546,6 +720,7 @@ local function normalize_accounts_response(data)
     paused = 0,
     disabled = 0,
     items = {},
+    brief_list = {},
   }
 
   local list = {}
@@ -564,6 +739,7 @@ local function normalize_accounts_response(data)
       elseif status_key == "disabled" then
         summary.disabled = summary.disabled + 1
       end
+      local five_hour, seven_day, updated_at, reset_credits = extract_passive_windows(acc, now_ts)
       list[#list + 1] = {
         id = acc.id,
         name = tostring(acc.name or ("账号 #" .. tostring(acc.id or i))),
@@ -572,24 +748,49 @@ local function normalize_accounts_response(data)
         status = tostring(acc.status or "unknown"),
         status_key = status_key,
         schedulable = acc.schedulable ~= false,
+        error_message = type(acc.error_message) == "string" and acc.error_message or nil,
+        expires_at = parse_timestamp(acc.expires_at),
+        current_concurrency = to_num(acc.current_concurrency, 0),
+        concurrency = to_num(acc.concurrency, 0),
+        five_hour = five_hour,
+        seven_day = seven_day,
+        updated_at = updated_at,
+        reset_credits = reset_credits,
         rank = rank,
-        window = extract_window_summary(acc),
+        window = format_window_brief(five_hour, seven_day, acc),
       }
     end
   end
+
+  local focus, missing_id = select_focus_account(list, focus_account_id)
 
   table.sort(list, function(a, b)
     if a.rank ~= b.rank then
       return a.rank < b.rank
     end
-    return a.name < b.name
+    return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
   end)
 
   local limit = math.min(#list, 6)
   for i = 1, limit do
     summary.items[i] = list[i]
   end
-  return summary
+
+  local brief_limit = math.min(#list, 20)
+  for i = 1, brief_limit do
+    local a = list[i]
+    summary.brief_list[i] = {
+      id = a.id,
+      name = a.name,
+      platform = a.platform,
+      account_type = a.account_type,
+      status_key = a.status_key,
+      status = a.status,
+      has_window = (a.five_hour ~= nil or a.seven_day ~= nil),
+    }
+  end
+
+  return summary, focus, missing_id
 end
 
 local function has_credentials(cfg)
@@ -612,6 +813,7 @@ local function normalize_cfg(raw_cfg)
     base_url = url,
     auth_mode = mode,
     proxy_mode = normalize_proxy_mode(raw_cfg.proxy_mode),
+    focus_account_id = math.max(0, math.floor(tonumber(raw_cfg.focus_account_id) or 0)),
     email = trim(raw_cfg.email),
     password = type(raw_cfg.password) == "string" and raw_cfg.password or "",
     admin_key = type(raw_cfg.admin_key) == "string" and trim(raw_cfg.admin_key) or "",
@@ -629,6 +831,8 @@ local function fetch_all_data(group, cfg, auth_cache, health, cb)
     personal_usage = nil,
     admin_stats = nil,
     accounts = nil,
+    focus_account = nil,
+    focus_missing_id = nil,
     auth_error = nil,
     warnings = {},
   }
@@ -790,7 +994,10 @@ local function fetch_all_data(group, cfg, auth_cache, health, cb)
       end
       return
     end
-    result.accounts = normalize_accounts_response(data)
+    local summary, focus, missing_id = normalize_accounts_response(data, cfg.focus_account_id, os.time())
+    result.accounts = summary
+    result.focus_account = focus
+    result.focus_missing_id = missing_id
   end)
 
   for i = 1, #tasks do
@@ -931,5 +1138,8 @@ function M.test_connection(raw_cfg, cb)
 
   return group.cancel
 end
+
+M.parse_timestamp = parse_timestamp
+M.normalize_accounts_response = normalize_accounts_response
 
 return M

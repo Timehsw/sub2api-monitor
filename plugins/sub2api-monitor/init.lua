@@ -2,11 +2,11 @@
 ==IslandPlugin==
 @id sub2api-monitor
 @name Sub2API 监控
-@version 0.1.1
+@version 0.2.0
 @api 1
 @min_host 0.4.15
 @author NodeLane User
-@description 监控 Sub2API 中转服务在线状态（防停电/NGINX 异常）并定时获取管理员全站与个人额度
+@description 监控 Sub2API 中转服务在线状态（防停电/NGINX 异常）、主力号 5h/7d 被动缓存额度与个人/全站今日消费占比
 @icon Cloud
 @tags AI 效率 系统
 ==/IslandPlugin==
@@ -14,14 +14,18 @@
 poll_interval = { type = "slider", label = "检测间隔", description = "每隔多少秒检测一次服务健康与额度", default = 60, min = 15, max = 600, step = 15, unit = "秒" }
 timeout_sec = { type = "slider", label = "请求超时", default = 12, min = 5, max = 30, step = 1, unit = "秒" }
 fail_threshold = { type = "slider", label = "离线告警阈值", description = "连续失败多少次后触发停电/离线告警", default = 2, min = 1, max = 5, step = 1, unit = "次" }
+focus_account_id = { type = "number", label = "关注账号 ID", description = "填写账号管理中的数字 ID；填 0 自动选择首个启用中的 OAuth 账号", default = 0, min = 0, max = 999999, step = 1 }
+window_warn_percent = { type = "slider", label = "5h/7d 额度预警阈值", description = "主力号 5h 或 7d 已用占比达到该值时提醒，设为 0 关闭", default = 85, min = 0, max = 95, step = 5, unit = "%" }
 low_balance_usd = { type = "number", label = "低余额预警阈值", description = "个人余额低于该金额时提醒，设为 0 关闭", default = 10, min = 0, max = 100000, step = 1, unit = "USD" }
-compact_metric = { type = "select", label = "收起态显示指标", default = "balance", options = [{ value = "balance", label = "个人余额" }, { value = "today_cost", label = "全站今日消费" }, { value = "accounts", label = "上游账号数" }] }
+compact_metric = { type = "select", label = "收起态显示指标", default = "window", options = [{ value = "window", label = "主力号 5h/7d" }, { value = "today_share", label = "今日个人/全站" }, { value = "balance", label = "个人余额" }, { value = "accounts", label = "上游账号数" }] }
 connection = { type = "custom", label = "服务连接", default = { base_url = "", auth_mode = "email_password", proxy_mode = "auto", email = "" } }
 ==/Settings==
 ==Channels==
 status = { kind = "activity", label = "服务与额度状态", resident = "always" }
 outage = { kind = "alert", label = "服务异常 / 停电告警", level = "prominent", sound = "default" }
 recovered = { kind = "alert", label = "服务恢复通知", level = "banner", sound = "builtin:clear" }
+account_error = { kind = "alert", label = "主力账号异常告警", level = "prominent", sound = "default" }
+window_quota = { kind = "alert", label = "5h / 7d 额度预警", level = "banner", sound = "default" }
 quota = { kind = "alert", label = "低额度预警", level = "banner", sound = "default" }
 ==/Channels==
 ==Commands==
@@ -44,11 +48,16 @@ local state = {
   last_warning = nil,
   warnings = {},
   quota_alerted = false,
+  focus_account_bad = false,
+  warned_5h = false,
+  warned_7d = false,
   auth_error = nil,
   personal = nil,
   personal_usage = nil,
   admin_stats = nil,
   accounts = nil,
+  focus_account = nil,
+  focus_missing_id = nil,
   last_success_at = nil,
   last_test_ok = nil,
   last_test_message = nil,
@@ -60,6 +69,7 @@ local poll_handle = nil
 local active_cancel = nil
 local last_connection_key = nil
 local last_poll_interval = nil
+local last_focus_account_id = nil
 local act = nil
 local pref_session = nil
 
@@ -83,6 +93,7 @@ local function read_connection_cfg()
     base_url = conn.base_url or "",
     auth_mode = auth_mode,
     proxy_mode = proxy_mode,
+    focus_account_id = math.max(0, math.floor(tonumber(island.settings.focus_account_id) or 0)),
     email = conn.email or "",
     password = read_secret(conn.password),
     admin_key = read_secret(conn.admin_key),
@@ -175,8 +186,59 @@ local function handle_fetch_result(res)
     if res.personal ~= nil then state.personal = res.personal end
     if res.personal_usage ~= nil then state.personal_usage = res.personal_usage end
     if res.admin_stats ~= nil then state.admin_stats = res.admin_stats end
-    if res.accounts ~= nil then state.accounts = res.accounts end
+    if res.accounts ~= nil then
+      state.accounts = res.accounts
+      state.focus_account = res.focus_account
+      state.focus_missing_id = res.focus_missing_id
+    end
     state.last_success_at = now_ts
+
+    -- 主力账号异常 / 限流告警跳变判定
+    local focus = res.focus_account
+    if focus then
+      local bad = focus.status_key ~= "normal"
+      if bad then
+        if not state.focus_account_bad then
+          state.focus_account_bad = true
+          local status_label = (focus.status_key == "error" and "错误")
+            or (focus.status_key == "warning" and "限流")
+            or (focus.status_key == "paused" and "暂停")
+            or (focus.status_key == "disabled" and "停用")
+            or "异常"
+          emit_alert("account_error", {
+            name = focus.name,
+            status_label = status_label,
+            error_message = focus.error_message,
+          })
+          island.log.warn("Sub2API 主力账号异常:", tostring(focus.id), status_label)
+        end
+      else
+        state.focus_account_bad = false
+      end
+
+      -- 主力号 5h / 7d 窗口额度预警（各自独立防抖）
+      local win_thr = tonumber(island.settings.window_warn_percent) or 85
+      if win_thr > 0 then
+        local function check_win(win_data, flag_key, label)
+          if not win_data then return end
+          if win_data.used_percent >= win_thr then
+            if not state[flag_key] then
+              state[flag_key] = true
+              emit_alert("window_quota", {
+                window_label = label,
+                used_percent = win_data.used_percent,
+                remaining_percent = win_data.remaining_percent,
+                remaining_seconds = win_data.remaining_seconds,
+              })
+            end
+          else
+            state[flag_key] = false
+          end
+        end
+        check_win(focus.five_hour, "warned_5h", "5h")
+        check_win(focus.seven_day, "warned_7d", "7d")
+      end
+    end
 
     -- 低余额预警跳变判定
     local low_thr = tonumber(island.settings.low_balance_usd) or 0
@@ -283,6 +345,7 @@ island.preferences {
 
 local initial_cfg = read_connection_cfg()
 last_connection_key = connection_signature(initial_cfg)
+last_focus_account_id = initial_cfg.focus_account_id
 
 island.on("settings", function()
   local new_cfg = read_connection_cfg()
@@ -296,14 +359,28 @@ island.on("settings", function()
 
   if new_key ~= last_connection_key then
     last_connection_key = new_key
+    last_focus_account_id = new_cfg.focus_account_id
     auth_cache = {}
     state.auth_error = nil
     state.quota_alerted = false
+    state.focus_account_bad = false
+    state.warned_5h = false
+    state.warned_7d = false
     state.personal = nil
     state.personal_usage = nil
     state.admin_stats = nil
     state.accounts = nil
+    state.focus_account = nil
+    state.focus_missing_id = nil
     state.warnings = {}
+    refresh_now()
+  elseif new_cfg.focus_account_id ~= last_focus_account_id then
+    last_focus_account_id = new_cfg.focus_account_id
+    state.focus_account_bad = false
+    state.warned_5h = false
+    state.warned_7d = false
+    state.focus_account = nil
+    state.focus_missing_id = nil
     refresh_now()
   else
     notify_ui()

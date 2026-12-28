@@ -54,23 +54,59 @@ local function build_status_nodes(state, on_refresh_now)
     }
   end
 
+  if state.focus_account then
+    local f = state.focus_account
+    local parts = { "#" .. tostring(f.id or "?"), tostring(f.name) }
+    if f.five_hour then
+      parts[#parts + 1] = string.format("5h 剩%.0f%%", f.five_hour.remaining_percent)
+    end
+    if f.seven_day then
+      parts[#parts + 1] = string.format("7d 剩%.0f%%", f.seven_day.remaining_percent)
+    end
+    nodes[#nodes + 1] = p.key_value {
+      label = "当前关注主力号",
+      value = table.concat(parts, " · "),
+    }
+  elseif state.focus_missing_id then
+    nodes[#nodes + 1] = p.callout {
+      title = "关注账号 ID 未匹配",
+      message = "未找到账号 #" .. tostring(state.focus_missing_id) .. "，请在「监控与提醒」中核对或设为 0 自动选取。",
+      tone = "warning",
+    }
+  end
+
+  local sh = view.compute_today_share(state)
+  if sh.has_personal and state.admin_stats then
+    nodes[#nodes + 1] = p.key_value {
+      label = "今日消费占比（个人 / 全站）",
+      value = string.format("%s / %s（%.1f%%）", view.fmt_usd(sh.my_actual), view.fmt_usd(sh.all_actual), sh.pct),
+    }
+  elseif state.admin_stats then
+    nodes[#nodes + 1] = p.key_value {
+      label = "全站今日消费（实际 / 标准）",
+      value = view.fmt_usd(state.admin_stats.today_actual_cost) .. " / " .. view.fmt_usd(state.admin_stats.today_cost),
+    }
+  end
   if state.personal and type(state.personal.balance) == "number" then
     nodes[#nodes + 1] = p.key_value {
       label = "个人可用余额",
       value = view.fmt_usd(state.personal.balance),
     }
   end
-  if state.admin_stats then
-    nodes[#nodes + 1] = p.key_value {
-      label = "上游账号池",
-      value = string.format("正常 %d / 错误 %d / 总计 %d",
-        math.floor(state.admin_stats.normal_accounts or 0),
-        math.floor(state.admin_stats.error_accounts or 0),
-        math.floor(state.admin_stats.total_accounts or 0)),
-    }
-    nodes[#nodes + 1] = p.key_value {
-      label = "全站今日消费（实际 / 标准）",
-      value = view.fmt_usd(state.admin_stats.today_actual_cost) .. " / " .. view.fmt_usd(state.admin_stats.today_cost),
+  if state.accounts and state.accounts.brief_list and #state.accounts.brief_list > 0 then
+    local rows = {}
+    for i = 1, #state.accounts.brief_list do
+      local a = state.accounts.brief_list[i]
+      rows[i] = {
+        "#" .. tostring(a.id or "?"),
+        tostring(a.platform) .. (a.account_type ~= "" and ("/" .. a.account_type) or ""),
+        tostring(a.name),
+        tostring(a.status) .. (a.has_window and " · 含5h/7d" or ""),
+      }
+    end
+    nodes[#nodes + 1] = p.table {
+      columns = { "ID", "平台/类型", "名称", "状态" },
+      rows = rows,
     }
   end
   if state.last_test_message then
@@ -191,6 +227,8 @@ function M.create_mount(state, get_timeout_ms, on_refresh_now)
                 "poll_interval",
                 "timeout_sec",
                 "fail_threshold",
+                "focus_account_id",
+                "window_warn_percent",
                 "low_balance_usd",
                 "compact_metric",
               },

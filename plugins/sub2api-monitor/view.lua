@@ -1,7 +1,16 @@
 -- Sub2API 监控插件声明式桌面 View 与预览构建模块
--- 仅使用 island.d.lua 中合法的语义图标与自适应颜色引用
+-- v0.2.0：卡片式统一视觉设计（双 270° 仪表环 + 个人/全站占比进度条 + 进度环收起态）
+-- 仅使用 island.d.lua 中合法的语义图标与自适应颜色引用，100% 数据来源为 Sub2API 只读接口
 
 local M = {}
+
+local function clamp01(v)
+  local n = tonumber(v) or 0
+  if n ~= n then return 0 end
+  if n < 0 then return 0 end
+  if n > 1 then return 1 end
+  return n
+end
 
 local function fmt_usd(v, compact)
   local n = tonumber(v) or 0
@@ -58,6 +67,28 @@ local function fmt_duration(sec)
   end
 end
 
+local function fmt_reset_countdown(sec)
+  if type(sec) ~= "number" then
+    return "重置时间未知"
+  end
+  if sec <= 0 then
+    return "已重置"
+  end
+  local s = math.floor(sec)
+  if s >= 86400 then
+    local d = math.floor(s / 86400)
+    local h = math.floor((s % 86400) / 3600)
+    return string.format("%dd %dh 后重置", d, h)
+  elseif s >= 3600 then
+    local h = math.floor(s / 3600)
+    local m = math.floor((s % 3600) / 60)
+    return string.format("%dh %dm 后重置", h, m)
+  elseif s >= 60 then
+    return string.format("%dm 后重置", math.floor(s / 60))
+  end
+  return "即将重置"
+end
+
 local function fmt_time(ts)
   if type(ts) ~= "number" or ts <= 0 then
     return "尚未同步"
@@ -65,36 +96,64 @@ local function fmt_time(ts)
   return os.date("%H:%M:%S", ts)
 end
 
-local function platform_badge(platform)
-  local p = tostring(platform or ""):lower()
-  if p:find("anthropic", 1, true) or p:find("claude", 1, true) then
-    return "CLD"
-  elseif p:find("openai", 1, true) or p:find("gpt", 1, true) then
-    return "OAI"
-  elseif p:find("gemini", 1, true) or p:find("google", 1, true) then
-    return "GEM"
-  elseif p:find("antigravity", 1, true) then
-    return "AGY"
-  elseif p:find("grok", 1, true) then
-    return "GRK"
+local function fmt_short_time(ts)
+  if type(ts) ~= "number" or ts <= 0 then
+    return "--:--"
   end
-  local short = p:sub(1, 3):upper()
-  return short ~= "" and short or "API"
+  return os.date("%H:%M", ts)
+end
+
+local function platform_label(platform, account_type)
+  local p = tostring(platform or ""):lower()
+  local code = "API"
+  if p:find("openai", 1, true) or p:find("gpt", 1, true) then
+    code = "OpenAI"
+  elseif p:find("anthropic", 1, true) or p:find("claude", 1, true) then
+    code = "Claude"
+  elseif p:find("gemini", 1, true) or p:find("google", 1, true) then
+    code = "Gemini"
+  elseif p:find("antigravity", 1, true) then
+    code = "Antigravity"
+  elseif p:find("grok", 1, true) then
+    code = "Grok"
+  elseif p ~= "" then
+    code = platform:sub(1, 8)
+  end
+  local t = tostring(account_type or ""):lower()
+  if t == "oauth" then
+    return code .. " OAuth"
+  elseif t == "apikey" or t == "api_key" then
+    return code .. " Key"
+  end
+  return code
 end
 
 local function status_badge_info(status_key, raw_status, C)
   if status_key == "normal" then
-    return "正常", C.positive
+    return "正常", C.positive, "positive"
   elseif status_key == "error" then
-    return "错误", C.destructive
+    return "错误", C.destructive, "destructive"
   elseif status_key == "warning" then
-    return "限流", C.warning
+    return "限流", C.warning, "warning"
   elseif status_key == "paused" then
-    return "暂停", C.text.secondary
+    return "暂停", C.text.secondary, "neutral"
   elseif status_key == "disabled" then
-    return "停用", C.text.tertiary
+    return "停用", C.text.tertiary, "neutral"
   end
-  return tostring(raw_status or "未知"), C.text.secondary
+  return tostring(raw_status or "未知"), C.text.secondary, "neutral"
+end
+
+local function quota_tone_and_color(used_percent, warn_threshold, C)
+  local used = tonumber(used_percent) or 0
+  local thr = tonumber(warn_threshold) or 85
+  if thr > 0 and used >= thr then
+    return "destructive", C.destructive
+  end
+  local amber = thr > 0 and math.max(50, thr - 15) or 70
+  if used >= amber then
+    return "warning", C.warning
+  end
+  return "positive", C.positive
 end
 
 local function is_low_balance(state, settings)
@@ -107,6 +166,42 @@ local function is_low_balance(state, settings)
     return false
   end
   return p.balance < threshold
+end
+
+local function compute_today_share(state)
+  local pu = state.personal_usage
+  local ad = state.admin_stats
+  local my_actual = pu and (tonumber(pu.today_actual_cost) or 0) or 0
+  local my_std = pu and (tonumber(pu.today_cost) or 0) or 0
+  local my_req = pu and (tonumber(pu.today_requests) or 0) or 0
+  local all_actual = ad and (tonumber(ad.today_actual_cost) or 0) or 0
+  local all_std = ad and (tonumber(ad.today_cost) or 0) or 0
+  local all_req = ad and (tonumber(ad.today_requests) or 0) or 0
+
+  local has_personal = type(state.personal) == "table" and state.personal.mode ~= "admin_key_only" and pu ~= nil
+  local pct = 0
+  local ratio = 0
+  if has_personal then
+    if all_actual > 0 then
+      ratio = clamp01(my_actual / all_actual)
+      pct = math.min(100, (my_actual / all_actual) * 100)
+    elseif all_std > 0 then
+      ratio = clamp01(my_std / all_std)
+      pct = math.min(100, (my_std / all_std) * 100)
+    end
+  end
+
+  return {
+    has_personal = has_personal,
+    my_actual = my_actual,
+    my_std = my_std,
+    my_req = my_req,
+    all_actual = all_actual,
+    all_std = all_std,
+    all_req = all_req,
+    pct = pct,
+    ratio = ratio,
+  }
 end
 
 local function resolve_visual_status(state, settings, C)
@@ -122,12 +217,23 @@ local function resolve_visual_status(state, settings, C)
     end
     return "Cloud", C.text.secondary, "unconfigured"
   end
+
+  local focus = state.focus_account
+  if focus and (focus.status_key == "error" or focus.status_key == "warning") then
+    return "Warning", focus.status_key == "error" and C.destructive or C.warning, "focus_error"
+  end
+
+  local thr = tonumber(settings.window_warn_percent) or 85
+  if thr > 0 and focus then
+    if (focus.five_hour and focus.five_hour.used_percent >= thr)
+      or (focus.seven_day and focus.seven_day.used_percent >= thr)
+    then
+      return "Warning", C.warning, "window_high"
+    end
+  end
+
   if is_low_balance(state, settings) then
     return "Warning", C.warning, "low_balance"
-  end
-  local stats = state.admin_stats
-  if stats and (tonumber(stats.error_accounts) or 0) > 0 then
-    return "Warning", C.warning, "account_error"
   end
   if state.health and state.health.ok then
     return "Check", C.positive, "ok"
@@ -135,313 +241,427 @@ local function resolve_visual_status(state, settings, C)
   return "Cloud", C.text.secondary, "init"
 end
 
-local function compact_metric_text(state, settings)
+local function build_compact(ui, C, state, settings, sym_name, sym_color, mode_tag)
+  local metric = settings.compact_metric or "window"
+  local focus = state.focus_account
+  local thr = tonumber(settings.window_warn_percent) or 85
+
+  -- 异常 / 离线 / 未配置态优先显示清晰提示
   if state.is_down or (state.health and state.health.ok == false) then
-    return (state.health and state.health.short_label) or "离线"
-  end
-  if state.auth_error then
-    return "认证失效"
-  end
-  if not state.configured then
-    if state.health and state.health.ok then
-      return "在线 · 待配置"
-    end
-    return "待配置"
-  end
-  if not state.health then
-    return "检测中"
-  end
-
-  local metric = settings.compact_metric or "balance"
-  if metric == "today_cost" and state.admin_stats then
-    return "今日 " .. fmt_usd(state.admin_stats.today_actual_cost, true)
-  elseif metric == "accounts" and state.admin_stats then
-    return string.format("账号 %d/%d",
-      math.floor(state.admin_stats.normal_accounts or 0),
-      math.floor(state.admin_stats.total_accounts or 0))
-  end
-
-  -- 默认展示个人余额；若当前是 admin_key 模式则回退全站今日消费或账号数
-  if state.personal and type(state.personal.balance) == "number" then
-    return fmt_usd(state.personal.balance, true)
-  elseif state.admin_stats then
-    return "今日 " .. fmt_usd(state.admin_stats.today_actual_cost, true)
-  end
-  return "在线"
-end
-
-local function compact_vertical_text(state, settings)
-  if state.is_down or (state.health and state.health.ok == false) then
-    return "离线"
-  end
-  if state.auth_error then
-    return "认证"
-  end
-  if not state.configured then
-    return "待配"
-  end
-  if state.personal and type(state.personal.balance) == "number" then
-    local b = state.personal.balance
-    if b >= 1000 then
-      return string.format("$%.0fk", b / 1000)
-    end
-    return string.format("$%.0f", b)
-  end
-  if state.admin_stats then
-    return string.format("%d/%d",
-      math.floor(state.admin_stats.normal_accounts or 0),
-      math.floor(state.admin_stats.total_accounts or 0))
-  end
-  return "OK"
-end
-
-local function build_personal_page(ui, C, state, settings)
-  local p = state.personal
-  local u = state.personal_usage
-  if type(p) == "table" and p.mode == "admin_key_only" then
-    return ui.vstack {
-      key = "page-personal",
-      spacing = 8,
-      ui.hstack {
-        spacing = 6,
-        ui.symbol("Info", { color = C.text.secondary }),
-        ui.text("当前为管理员 API Key 模式", { style = "subtitle" }),
+    local label = (state.health and state.health.short_label) or "离线"
+    return {
+      leading = ui.symbol("Error", { key = "status-icon", color = C.destructive, shrink = false }),
+      trailing = ui.text(label, { key = "compact-metric", style = "metric", color = C.destructive, transition = "fade" }),
+      vertical = ui.vstack {
+        spacing = 4, align = "center",
+        ui.symbol("Error", { key = "status-icon-v", color = C.destructive }),
+        ui.text("离线", { key = "compact-metric-v", style = "caption", color = C.destructive }),
       },
-      ui.text("管理员密钥仅用于拉取全站总览与上游账号池。如需同时查看个人余额，请在设置中切换为「邮箱 + 密码」。", {
-        style = "caption",
-        color = C.text.secondary,
-        lines = 3,
+    }, ui.symbol("Error", { key = "minimal-icon", color = C.destructive })
+  end
+
+  if state.auth_error then
+    return {
+      leading = ui.symbol("Warning", { key = "status-icon", color = C.warning, shrink = false }),
+      trailing = ui.text("认证失效", { key = "compact-metric", style = "metric", color = C.warning, transition = "fade" }),
+      vertical = ui.vstack {
+        spacing = 4, align = "center",
+        ui.symbol("Warning", { key = "status-icon-v", color = C.warning }),
+        ui.text("认证", { key = "compact-metric-v", style = "caption", color = C.warning }),
+      },
+    }, ui.symbol("Warning", { key = "minimal-icon", color = C.warning })
+  end
+
+  if not state.configured then
+    local label = (state.health and state.health.ok) and "在线 · 待配置" or "待配置"
+    return {
+      leading = ui.symbol("Cloud", { key = "status-icon", color = sym_color, shrink = false }),
+      trailing = ui.text(label, { key = "compact-metric", style = "metric", color = C.text.primary, transition = "fade" }),
+      vertical = ui.vstack {
+        spacing = 4, align = "center",
+        ui.symbol("Cloud", { key = "status-icon-v", color = sym_color }),
+        ui.text("待配", { key = "compact-metric-v", style = "caption", color = C.text.secondary }),
+      },
+    }, ui.symbol("Cloud", { key = "minimal-icon", color = sym_color })
+  end
+
+  -- 主力号 5h/7d 模式（默认）：左环形进度 + 右剩余空间
+  if metric == "window" and focus and (focus.five_hour or focus.seven_day) then
+    if focus.status_key == "error" or focus.status_key == "warning" then
+      local bad_text = focus.status_key == "error" and "主力号错误" or "主力号限流"
+      return {
+        leading = ui.symbol("Warning", { key = "status-icon", color = sym_color, shrink = false }),
+        trailing = ui.text(bad_text, { key = "compact-metric", style = "metric", color = sym_color, transition = "fade" }),
+        vertical = ui.vstack {
+          spacing = 4, align = "center",
+          ui.symbol("Warning", { key = "status-icon-v", color = sym_color }),
+          ui.text("异常", { key = "compact-metric-v", style = "caption", color = sym_color }),
+        },
+      }, ui.symbol("Warning", { key = "minimal-icon", color = sym_color })
+    end
+
+    local primary = focus.five_hour or focus.seven_day
+    local _, ring_color = quota_tone_and_color(primary.used_percent, thr, C)
+    local ratio = clamp01(primary.remaining_percent / 100)
+    local text
+    if focus.five_hour and focus.seven_day then
+      text = string.format("剩%.0f%% · 7d %.0f%%", focus.five_hour.remaining_percent, focus.seven_day.remaining_percent)
+    elseif focus.five_hour then
+      text = string.format("5h 剩%.0f%%", focus.five_hour.remaining_percent)
+    else
+      text = string.format("7d 剩%.0f%%", focus.seven_day.remaining_percent)
+    end
+    local ring = ui.ring(ratio, {
+      key = "status-ring",
+      frame = { w = 18, h = 18 },
+      width = 2.5,
+      cap = "round",
+      color = ring_color,
+    })
+    local min_ring = ui.ring(ratio, {
+      key = "minimal-ring",
+      frame = { w = 18, h = 18 },
+      width = 2.5,
+      cap = "round",
+      color = ring_color,
+    })
+    return {
+      leading = ring,
+      trailing = ui.text(text, {
+        key = "compact-metric",
+        style = "metric",
+        color = C.text.primary,
+        transition = "numeric",
       }),
-      ui.text("提示：向下滚动或切到第 2 页查看全站数据。", {
-        style = "caption",
-        color = C.text.tertiary,
-      }),
+      vertical = ui.vstack {
+        spacing = 4, align = "center",
+        ui.ring(ratio, { key = "status-ring-v", frame = { w = 18, h = 18 }, width = 2.5, cap = "round", color = ring_color }),
+        ui.text(string.format("%.0f%%", primary.remaining_percent), { key = "compact-metric-v", style = "caption", color = ring_color }),
+      },
+    }, min_ring
+  end
+
+  -- 其他指标模式
+  local text = "在线"
+  local vtext = "OK"
+  if not state.health then
+    text = "检测中"
+    vtext = "..."
+  elseif metric == "today_share" then
+    local sh = compute_today_share(state)
+    if sh.has_personal then
+      text = string.format("%s / %s", fmt_usd(sh.my_actual, true), fmt_usd(sh.all_actual, true))
+      vtext = string.format("%.0f%%", sh.pct)
+    elseif state.admin_stats then
+      text = "今日 " .. fmt_usd(sh.all_actual, true)
+      vtext = fmt_usd(sh.all_actual, true)
+    end
+  elseif metric == "accounts" and state.admin_stats then
+    text = string.format("账号 %d/%d",
+      math.floor(state.admin_stats.normal_accounts or 0),
+      math.floor(state.admin_stats.total_accounts or 0))
+    vtext = string.format("%d/%d",
+      math.floor(state.admin_stats.normal_accounts or 0),
+      math.floor(state.admin_stats.total_accounts or 0))
+  elseif state.personal and type(state.personal.balance) == "number" then
+    text = fmt_usd(state.personal.balance, true)
+    vtext = state.personal.balance >= 1000
+      and string.format("$%.0fk", state.personal.balance / 1000)
+      or string.format("$%.0f", state.personal.balance)
+  elseif state.admin_stats then
+    text = "今日 " .. fmt_usd(state.admin_stats.today_actual_cost, true)
+    vtext = fmt_usd(state.admin_stats.today_actual_cost, true)
+  end
+
+  local metric_color = (mode_tag == "low_balance" or mode_tag == "focus_error" or mode_tag == "window_high")
+    and sym_color or C.text.primary
+  return {
+    leading = ui.symbol(sym_name, { key = "status-icon", color = sym_color, shrink = false }),
+    trailing = ui.text(text, {
+      key = "compact-metric",
+      style = "metric",
+      color = metric_color,
+      transition = mode_tag == "ok" and "numeric" or "fade",
+    }),
+    vertical = ui.vstack {
+      spacing = 4, align = "center",
+      ui.symbol(sym_name, { key = "status-icon-v", color = sym_color }),
+      ui.text(vtext, { key = "compact-metric-v", style = "caption", color = metric_color }),
+    },
+  }, ui.symbol(sym_name, { key = "minimal-icon", color = sym_color })
+end
+
+local function build_window_card(ui, C, key, title, win_data, warn_thr)
+  if not win_data then
+    return ui.zstack {
+      key = key,
+      surface = "neutral",
+      padding = { x = 12, y = 10 },
+      frame = { w = "fill" },
+      ui.hstack {
+        spacing = 10,
+        align = "center",
+        ui.gauge(0, {
+          key = key .. "-gauge",
+          frame = { w = 62, h = 62 },
+          width = 5,
+          cap = "round",
+          color = C.text.tertiary,
+          center = ui.text("--", { style = "metric", color = C.text.tertiary }),
+        }),
+        ui.vstack {
+          spacing = 3,
+          frame = { w = "fill" },
+          ui.text(title, { style = "subtitle" }),
+          ui.text("暂无缓存采样", { style = "caption", color = C.text.secondary }),
+          ui.text("正常调用后自动同步", { style = "caption", color = C.text.tertiary }),
+        },
+      },
     }
   end
 
-  if type(p) ~= "table" then
+  local _, color = quota_tone_and_color(win_data.used_percent, warn_thr, C)
+  local rem = win_data.remaining_percent
+  local ratio = clamp01(rem / 100)
+  local used_text = win_data.reset_done
+    and "已重置 · 可用满额"
+    or string.format("已用 %.0f%%", win_data.used_percent)
+  local reset_text = win_data.reset_done
+    and "等待下次调用采样"
+    or fmt_reset_countdown(win_data.remaining_seconds)
+
+  return ui.zstack {
+    key = key,
+    surface = "neutral",
+    padding = { x = 12, y = 10 },
+    frame = { w = "fill" },
+    ui.hstack {
+      spacing = 10,
+      align = "center",
+      ui.gauge(ratio, {
+        key = key .. "-gauge",
+        frame = { w = 62, h = 62 },
+        width = 5,
+        cap = "round",
+        color = color,
+        center = ui.text(string.format("%.0f%%", rem), {
+          key = key .. "-rem",
+          style = "metric",
+          color = color,
+          transition = "numeric",
+        }),
+      }),
+      ui.vstack {
+        spacing = 3,
+        frame = { w = "fill" },
+        ui.text(title .. " 剩余", { style = "subtitle" }),
+        ui.text(used_text, { style = "caption", color = C.text.secondary }),
+        ui.text(reset_text, { style = "caption", color = C.text.tertiary, truncate = "tail" }),
+      },
+    },
+  }
+end
+
+local function build_focus_page(ui, C, state, settings, handlers)
+  if state.focus_missing_id then
     return ui.vstack {
-      key = "page-personal",
-      spacing = 6,
-      ui.text("个人额度", { style = "title" }),
-      ui.text(state.loading and "正在获取个人账户数据…" or "暂无个人额度数据", {
-        style = "caption",
-        color = C.text.secondary,
+      key = "page-focus",
+      spacing = 8,
+      ui.zstack {
+        surface = "warning",
+        padding = { x = 10, y = 8 },
+        ui.vstack {
+          spacing = 3,
+          ui.text("未找到关注的账号 #" .. tostring(state.focus_missing_id), { style = "subtitle" }),
+          ui.text("请在设置中确认「关注账号 ID」，或填 0 自动选择启用中的 OAuth 账号。", {
+            style = "caption",
+            lines = 2,
+          }),
+        },
+      },
+      ui.button(ui.text("打开设置"), handlers.on_open_settings, {
+        key = "btn-fix-focus",
+        frame = { w = 112, h = 30 },
       }),
     }
   end
 
-  local low = is_low_balance(state, settings)
-  local bal_color = low and C.warning or C.text.primary
-  local today_actual = u and u.today_actual_cost or 0
-  local today_std = u and u.today_cost or 0
-  local total_actual = u and u.total_actual_cost or 0
-  local total_std = u and u.total_cost or 0
-  local today_req = u and u.today_requests or 0
-  local total_req = u and u.total_requests or 0
-  local today_tok = u and u.today_tokens or 0
-  local total_tok = u and u.total_tokens or 0
+  local focus = state.focus_account
+  if not focus then
+    return ui.vstack {
+      key = "page-focus",
+      spacing = 8,
+      ui.zstack {
+        surface = "neutral",
+        padding = { x = 12, y = 12 },
+        ui.vstack {
+          spacing = 4,
+          ui.text(state.loading and "正在读取 Sub2API 缓存数据…" or "暂无主力账号数据", { style = "subtitle" }),
+          ui.text("仅读取 Sub2API 数据库被动缓存，不主动探测上游账号。", {
+            style = "caption",
+            color = C.text.secondary,
+            lines = 2,
+          }),
+        },
+      },
+    }
+  end
+
+  local warn_thr = tonumber(settings.window_warn_percent) or 85
+  local badge_text, _, badge_surface = status_badge_info(focus.status_key, focus.status, C)
+  local bar_surface = (focus.status_key == "error" and "destructive")
+    or (focus.status_key == "warning" and "warning")
+    or "neutral"
+  local right_meta = (focus.error_message and focus.error_message ~= "")
+    and focus.error_message
+    or ("采样 " .. fmt_short_time(focus.updated_at))
+  if focus.reset_credits then
+    right_meta = string.format("重置点 %.0f · %s", focus.reset_credits, right_meta)
+  end
 
   return ui.vstack {
-    key = "page-personal",
+    key = "page-focus",
     spacing = 8,
     ui.hstack {
       spacing = 8,
-      align = "center",
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("个人可用余额", { style = "caption", color = C.text.secondary }),
-        ui.text(fmt_usd(p.balance), {
-          key = "personal-balance",
-          style = "kpi",
-          color = bal_color,
+      build_window_card(ui, C, "card-5h", "5h 窗口", focus.five_hour, warn_thr),
+      build_window_card(ui, C, "card-7d", "7d 窗口", focus.seven_day, warn_thr),
+    },
+    ui.zstack {
+      key = "focus-bar",
+      surface = bar_surface,
+      padding = { x = 10, y = 6 },
+      ui.hstack {
+        spacing = 6,
+        align = "center",
+        ui.zstack {
+          surface = badge_surface,
+          padding = { x = 6, y = 1 },
+          ui.text(badge_text, { style = "caption" }),
+        },
+        ui.text(platform_label(focus.platform, focus.account_type), {
+          style = "caption",
+          color = bar_surface == "neutral" and C.text.secondary or nil,
+          shrink = false,
+        }),
+        ui.text("#" .. tostring(focus.id or "?") .. " " .. tostring(focus.name), {
+          style = "label",
+          frame = { w = "fill", min_w = 50 },
+          truncate = "tail",
+        }),
+        ui.text(right_meta, {
+          style = "caption",
+          color = bar_surface == "neutral" and C.text.tertiary or nil,
+          truncate = "tail",
+          frame = { max_w = 132 },
+        }),
+      },
+    },
+  }
+end
+
+local function build_compare_page(ui, C, state)
+  local sh = compute_today_share(state)
+  local ad = state.admin_stats
+  local p = state.personal
+
+  local share_header_right = sh.has_personal
+    and string.format("%.1f%%", sh.pct)
+    or "管理密钥模式"
+  local left_line = sh.has_personal
+    and string.format("个人 %s（标 %s · %s 次）", fmt_usd(sh.my_actual), fmt_usd(sh.my_std), fmt_count(sh.my_req))
+    or "个人数据需「邮箱 + 密码」模式"
+  local right_line = ad
+    and string.format("全站 %s（标 %s · %s 次）", fmt_usd(sh.all_actual), fmt_usd(sh.all_std), fmt_count(sh.all_req))
+    or "全站数据暂无"
+
+  local top_card = ui.zstack {
+    key = "card-today-share",
+    surface = "neutral",
+    padding = { x = 12, y = 8 },
+    ui.vstack {
+      spacing = 5,
+      ui.hstack {
+        spacing = 6,
+        align = "center",
+        ui.text("今日消费占比（个人 / 全站）", { style = "subtitle", frame = { w = "fill" } }),
+        ui.text(share_header_right, {
+          key = "today-share-pct",
+          style = "metric",
+          color = sh.has_personal and C.accent or C.text.secondary,
           transition = "numeric",
         }),
       },
-      ui.vstack {
-        spacing = 2,
-        align = "end",
-        ui.zstack {
-          surface = low and "warning" or "positive",
-          padding = { x = 6, y = 2 },
-          ui.text(low and "低于预警线" or "个人额度", { style = "caption" }),
-        },
-        ui.text(string.format("冻结 %s · RPM %s", fmt_usd(p.frozen_balance), fmt_count(p.rpm_limit)), {
-          style = "caption",
-          color = C.text.tertiary,
-        }),
-      },
-    },
-    ui.hstack {
-      spacing = 12,
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("今日消费 (实/标)", { style = "caption", color = C.text.tertiary }),
-        ui.text(fmt_usd(today_actual) .. " / " .. fmt_usd(today_std), { style = "metric" }),
-      },
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("累计消费 (实/标)", { style = "caption", color = C.text.tertiary }),
-        ui.text(fmt_usd(total_actual) .. " / " .. fmt_usd(total_std), { style = "metric" }),
-      },
-    },
-    ui.hstack {
-      spacing = 12,
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("今日请求 / Token", { style = "caption", color = C.text.tertiary }),
-        ui.text(fmt_count(today_req) .. " · " .. fmt_tokens(today_tok), { style = "metric" }),
-      },
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("累计请求 / Token", { style = "caption", color = C.text.tertiary }),
-        ui.text(fmt_count(total_req) .. " · " .. fmt_tokens(total_tok), { style = "metric" }),
+      ui.progress(sh.has_personal and sh.ratio or 0, {
+        key = "today-share-bar",
+        color = C.accent,
+      }),
+      ui.hstack {
+        spacing = 8,
+        ui.text(left_line, { style = "caption", color = C.text.secondary, frame = { w = "fill" }, truncate = "tail" }),
+        ui.text(right_line, { style = "caption", color = C.text.tertiary, truncate = "tail" }),
       },
     },
   }
-end
 
-local function build_admin_page(ui, C, state)
-  local s = state.admin_stats
-  if not s then
-    return ui.vstack {
-      key = "page-admin",
-      spacing = 6,
-      ui.text("全站总览", { style = "title" }),
-      ui.text("暂无全站统计数据（当前账号可能无管理员权限）", {
-        style = "caption",
-        color = C.text.secondary,
-        lines = 2,
-      }),
-    }
-  end
+  local bal_val = (sh.has_personal and p and type(p.balance) == "number") and fmt_usd(p.balance, true) or "--"
+  local bal_sub = (sh.has_personal and state.personal_usage)
+    and ("累计 " .. fmt_usd(state.personal_usage.total_actual_cost, true))
+    or "需账密模式"
 
-  local err_count = math.floor(s.error_accounts or 0)
-  local avg_sec = (tonumber(s.average_duration_ms) or 0) / 1000
+  local err_cnt = ad and math.floor(ad.error_accounts or 0) or 0
+  local pool_val = ad and string.format("%d / %d", math.floor(ad.normal_accounts or 0), math.floor(ad.total_accounts or 0)) or "--"
+  local pool_sub = ad and (err_cnt > 0 and string.format("%d 个异常", err_cnt) or "全部正常") or "暂无统计"
+  local pool_sub_color = err_cnt > 0 and C.warning or C.positive
+
+  local perf_val = ad and string.format("%d RPM", math.floor(ad.rpm or 0)) or "--"
+  local perf_sub = ad
+    and string.format("均响 %.1fs · %s", (tonumber(ad.average_duration_ms) or 0) / 1000, fmt_tokens(ad.total_tokens))
+    or "暂无统计"
+
+  local kpi_row = ui.hstack {
+    spacing = 8,
+    ui.zstack {
+      surface = "neutral",
+      padding = { x = 9, y = 6 },
+      frame = { w = "fill" },
+      ui.vstack {
+        spacing = 2,
+        ui.text("个人余额", { style = "caption", color = C.text.tertiary }),
+        ui.text(bal_val, { style = "metric" }),
+        ui.text(bal_sub, { style = "caption", color = C.text.secondary, truncate = "tail" }),
+      },
+    },
+    ui.zstack {
+      surface = "neutral",
+      padding = { x = 9, y = 6 },
+      frame = { w = "fill" },
+      ui.vstack {
+        spacing = 2,
+        ui.text("账号池可用", { style = "caption", color = C.text.tertiary }),
+        ui.text(pool_val, { style = "metric" }),
+        ui.text(pool_sub, { style = "caption", color = pool_sub_color, truncate = "tail" }),
+      },
+    },
+    ui.zstack {
+      surface = "neutral",
+      padding = { x = 9, y = 6 },
+      frame = { w = "fill" },
+      ui.vstack {
+        spacing = 2,
+        ui.text("全站性能", { style = "caption", color = C.text.tertiary }),
+        ui.text(perf_val, { style = "metric" }),
+        ui.text(perf_sub, { style = "caption", color = C.text.secondary, truncate = "tail" }),
+      },
+    },
+  }
 
   return ui.vstack {
-    key = "page-admin",
+    key = "page-compare",
     spacing = 8,
-    ui.hstack {
-      spacing = 8,
-      align = "center",
-      ui.text("全站总览", { style = "subtitle", frame = { w = "fill" } }),
-      ui.zstack {
-        surface = err_count > 0 and "warning" or "positive",
-        padding = { x = 6, y = 2 },
-        ui.text(string.format("正常 %d / 错误 %d / 总 %d",
-          math.floor(s.normal_accounts or 0),
-          err_count,
-          math.floor(s.total_accounts or 0)), { style = "caption" }),
-      },
-    },
-    ui.hstack {
-      spacing = 12,
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("今日全站消费", { style = "caption", color = C.text.tertiary }),
-        ui.text(fmt_usd(s.today_actual_cost), { style = "metric" }),
-        ui.text("标准 " .. fmt_usd(s.today_cost), { style = "caption", color = C.text.secondary }),
-      },
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("累计全站消费", { style = "caption", color = C.text.tertiary }),
-        ui.text(fmt_usd(s.total_actual_cost), { style = "metric" }),
-        ui.text("标准 " .. fmt_usd(s.total_cost, true), { style = "caption", color = C.text.secondary }),
-      },
-      ui.vstack {
-        spacing = 2,
-        frame = { w = "fill" },
-        ui.text("API 密钥 / 活跃", { style = "caption", color = C.text.tertiary }),
-        ui.text(string.format("%d/%d",
-          math.floor(s.active_api_keys or 0),
-          math.floor(s.total_api_keys or 0)), { style = "metric" }),
-        ui.text(string.format("%d 活跃用户", math.floor(s.active_users or 0)), { style = "caption", color = C.text.secondary }),
-      },
-    },
-    ui.hstack {
-      spacing = 12,
-      ui.text(string.format("总 Token %s · 总请求 %s", fmt_tokens(s.total_tokens), fmt_count(s.total_requests)), {
-        style = "caption",
-        color = C.text.secondary,
-        frame = { w = "fill" },
-      }),
-      ui.text(string.format("%d RPM · 均响 %.1fs", math.floor(s.rpm or 0), avg_sec), {
-        style = "caption",
-        color = C.text.tertiary,
-      }),
-    },
+    top_card,
+    kpi_row,
   }
-end
-
-local function build_accounts_page(ui, C, state)
-  local acc = state.accounts
-  if not acc or not acc.items or #acc.items == 0 then
-    return ui.vstack {
-      key = "page-accounts",
-      spacing = 6,
-      ui.text("上游账号池", { style = "title" }),
-      ui.text("暂无上游账号数据", { style = "caption", color = C.text.secondary }),
-    }
-  end
-
-  local rows = {
-    key = "page-accounts",
-    spacing = 5,
-    ui.hstack {
-      spacing = 6,
-      ui.text("上游账号池（异常优先）", { style = "subtitle", frame = { w = "fill" } }),
-      ui.text(string.format("共 %d · 正常 %d · 错误 %d",
-        math.floor(acc.total or #acc.items),
-        math.floor(acc.normal or 0),
-        math.floor(acc.error or 0)), {
-        style = "caption",
-        color = C.text.tertiary,
-      }),
-    },
-  }
-
-  local max_rows = math.min(#acc.items, 4)
-  for i = 1, max_rows do
-    local item = acc.items[i]
-    local badge_text, badge_color = status_badge_info(item.status_key, item.status, C)
-    local detail = item.window ~= "" and item.window or (item.account_type ~= "" and item.account_type or "-")
-    rows[#rows + 1] = ui.hstack {
-      key = "acc-" .. tostring(item.id or i),
-      spacing = 6,
-      align = "center",
-      ui.zstack {
-        surface = "neutral",
-        padding = { x = 5, y = 1 },
-        ui.text(platform_badge(item.platform), { style = "caption" }),
-      },
-      ui.text(item.name, {
-        style = "label",
-        frame = { w = "fill", min_w = 60 },
-        truncate = "tail",
-      }),
-      ui.text(detail, {
-        style = "caption",
-        color = C.text.secondary,
-        truncate = "tail",
-        frame = { max_w = 136 },
-      }),
-      ui.text(badge_text, {
-        style = "caption",
-        color = badge_color,
-        shrink = false,
-      }),
-    }
-  end
-
-  return ui.vstack(rows)
 end
 
 local function build_outage_body(ui, C, state)
@@ -451,7 +671,7 @@ local function build_outage_body(ui, C, state)
     spacing = 8,
     ui.zstack {
       surface = "destructive",
-      padding = { x = 10, y = 8 },
+      padding = { x = 12, y = 9 },
       ui.vstack {
         spacing = 4,
         ui.hstack {
@@ -466,20 +686,23 @@ local function build_outage_body(ui, C, state)
     },
   }
 
-  -- 显示上次成功同步的缓存数据，避免离线期间看不到参考额度
   local cache_parts = {}
-  if state.personal and type(state.personal.balance) == "number" then
-    cache_parts[#cache_parts + 1] = "上次余额 " .. fmt_usd(state.personal.balance)
+  local f = state.focus_account
+  if f then
+    if f.five_hour then
+      cache_parts[#cache_parts + 1] = string.format("5h 剩%.0f%%", f.five_hour.remaining_percent)
+    end
+    if f.seven_day then
+      cache_parts[#cache_parts + 1] = string.format("7d 剩%.0f%%", f.seven_day.remaining_percent)
+    end
   end
-  if state.admin_stats then
-    cache_parts[#cache_parts + 1] = string.format("账号 %d/%d",
-      math.floor(state.admin_stats.normal_accounts or 0),
-      math.floor(state.admin_stats.total_accounts or 0))
+  if state.personal and type(state.personal.balance) == "number" then
+    cache_parts[#cache_parts + 1] = "余额 " .. fmt_usd(state.personal.balance)
   end
   if #cache_parts > 0 then
     children[#children + 1] = ui.text(
-      "缓存数据（" .. fmt_time(state.last_success_at) .. "）：" .. table.concat(cache_parts, " · "),
-      { style = "caption", color = C.text.secondary }
+      "离线前缓存（" .. fmt_time(state.last_success_at) .. "）：" .. table.concat(cache_parts, " · "),
+      { style = "caption", color = C.text.secondary, truncate = "tail" }
     )
   end
 
@@ -520,7 +743,7 @@ local function build_header_subtitle(state)
       parts[#parts + 1] = string.format("在线 %dms", math.floor(state.health.latency_ms or 0))
     end
   else
-    parts[#parts + 1] = "待检测"
+    parts[#parts + 1] = "待配置"
   end
   if state.last_success_at then
     parts[#parts + 1] = "更新 " .. fmt_time(state.last_success_at)
@@ -533,31 +756,7 @@ function M.build_activity_view(state, settings, handlers)
   local ui = island.ui
   local C = ui.color
   local sym_name, sym_color, mode_tag = resolve_visual_status(state, settings, C)
-  local icon = ui.symbol(sym_name, { key = "status-icon", color = sym_color, shrink = false })
-  local metric_str = compact_metric_text(state, settings)
-  local metric_color = (mode_tag == "down" and C.destructive)
-    or ((mode_tag == "auth" or mode_tag == "low_balance") and C.warning)
-    or C.text.primary
-
-  local compact = {
-    leading = icon,
-    trailing = ui.text(metric_str, {
-      key = "compact-metric",
-      style = "metric",
-      color = metric_color,
-      transition = mode_tag == "ok" and "numeric" or "fade",
-    }),
-    vertical = ui.vstack {
-      spacing = 4,
-      align = "center",
-      ui.symbol(sym_name, { key = "status-icon-v", color = sym_color }),
-      ui.text(compact_vertical_text(state, settings), {
-        key = "compact-metric-v",
-        style = "caption",
-        color = metric_color,
-      }),
-    },
-  }
+  local compact, minimal = build_compact(ui, C, state, settings, sym_name, sym_color, mode_tag)
 
   local refresh_btn = ui.button(
     ui.symbol("Refresh", { color = C.text.primary }),
@@ -605,15 +804,19 @@ function M.build_activity_view(state, settings, handlers)
       or "尚未配置 Sub2API 服务地址与凭据。"
     bottom = ui.vstack {
       spacing = 8,
-      ui.text(unconf_title, {
-        style = "subtitle",
-        lines = 2,
-      }),
-      ui.text("支持「邮箱 + 密码」（个人 + 全站数据）或「管理员 API Key」（全站与账号池）。", {
-        style = "caption",
-        color = C.text.secondary,
-        lines = 2,
-      }),
+      ui.zstack {
+        surface = "neutral",
+        padding = { x = 12, y = 10 },
+        ui.vstack {
+          spacing = 4,
+          ui.text(unconf_title, { style = "subtitle", lines = 2 }),
+          ui.text("仅读取 Sub2API 自身只读接口与本地缓存，不主动探测上游账号。", {
+            style = "caption",
+            color = C.text.secondary,
+            lines = 2,
+          }),
+        },
+      },
       ui.button(ui.text("立即配置"), handlers.on_open_settings, {
         key = "btn-setup",
         frame = { w = 112, h = 32 },
@@ -621,28 +824,36 @@ function M.build_activity_view(state, settings, handlers)
     }
   else
     local page = state.page or 1
-    if page < 1 then page = 1 elseif page > 3 then page = 3 end
+    if page < 1 then page = 1 elseif page > 2 then page = 2 end
     bottom = ui.pager {
       key = "sub2api-pages",
       initial_page = page,
       on_change = handlers.on_page,
-      build_personal_page(ui, C, state, settings),
-      build_admin_page(ui, C, state),
-      build_accounts_page(ui, C, state),
+      build_focus_page(ui, C, state, settings, handlers),
+      build_compare_page(ui, C, state),
     }
   end
 
   local accent = (mode_tag == "down" and C.destructive)
-    or ((mode_tag == "auth" or mode_tag == "low_balance" or mode_tag == "account_error") and C.warning)
+    or ((mode_tag == "auth" or mode_tag == "low_balance" or mode_tag == "focus_error" or mode_tag == "window_high") and C.warning)
     or C.positive
+
+  local badge_surface = (mode_tag == "down" and "destructive")
+    or ((mode_tag == "auth" or mode_tag == "low_balance" or mode_tag == "focus_error" or mode_tag == "window_high") and "warning")
+    or "positive"
 
   return {
     accent = accent,
     compact = compact,
-    minimal = ui.symbol(sym_name, { key = "minimal-icon", color = sym_color }),
+    minimal = minimal,
     expanded = {
-      size = { tier = "l", w = 440, h = 236 },
-      leading = ui.symbol(sym_name, { key = "exp-icon", color = sym_color }),
+      size = { tier = "l", w = 460, h = 256 },
+      leading = ui.zstack {
+        key = "exp-badge",
+        surface = badge_surface,
+        padding = { x = 6, y = 6 },
+        ui.symbol(sym_name, { key = "exp-icon" }),
+      },
       center = ui.vstack {
         spacing = 2,
         ui.text("Sub2API 监控", { style = "title" }),
@@ -702,6 +913,44 @@ function M.build_alert_view(kind, payload)
         }),
       },
     }
+  elseif kind == "account_error" then
+    local name = tostring(payload.name or "主力账号")
+    local st = tostring(payload.status_label or "异常")
+    local detail = tostring(payload.error_message or ("状态已变为 " .. st))
+    return {
+      accent = C.destructive,
+      compact = {
+        leading = ui.symbol("Warning", { color = C.destructive }),
+        trailing = ui.text("主力号" .. st, { color = C.destructive }),
+      },
+      expanded = {
+        size = "m",
+        leading = ui.symbol("Warning", { color = C.destructive }),
+        center = ui.text("主力账号异常：" .. name, { style = "title", truncate = "tail" }),
+        bottom = ui.text(detail, { style = "subtitle", color = C.text.secondary, lines = 2 }),
+      },
+    }
+  elseif kind == "window_quota" then
+    local win = tostring(payload.window_label or "5h")
+    local used = tonumber(payload.used_percent) or 0
+    local rem = tonumber(payload.remaining_percent) or 0
+    local reset_txt = fmt_reset_countdown(payload.remaining_seconds)
+    return {
+      accent = C.warning,
+      compact = {
+        leading = ui.ring(clamp01(rem / 100), { frame = { w = 16, h = 16 }, width = 2.5, cap = "round", color = C.warning }),
+        trailing = ui.text(string.format("%s 剩%.0f%%", win, rem), { color = C.warning }),
+      },
+      expanded = {
+        size = "s",
+        leading = ui.symbol("Warning", { color = C.warning }),
+        center = ui.text(string.format("主力号 %s 额度紧张", win), { style = "title" }),
+        trailing = ui.text(string.format("已用 %.0f%% · %s", used, reset_txt), {
+          style = "caption",
+          color = C.warning,
+        }),
+      },
+    }
   else -- quota
     local bal = fmt_usd(payload.balance or 0)
     local thr = fmt_usd(payload.threshold or 0)
@@ -727,31 +976,47 @@ function M.build_preview(request, state, settings)
     return nil
   end
   if request.kind == "activity" and request.channel == "status" then
-    local view = M.build_activity_view(state, settings, {
+    local v = M.build_activity_view(state, settings, {
       on_refresh = function() end,
       on_open_settings = function() end,
       on_page = function() end,
     })
-    return { view = view, accent = view.accent }
+    return { view = v, accent = v.accent }
   elseif request.kind == "alert" then
     if request.channel == "outage" then
-      local view = M.build_alert_view("outage", {
+      local v = M.build_alert_view("outage", {
         reason = "HTTP 502（疑似停电 / NGINX 后端离线）",
         short_label = "停电 502",
       })
-      return { view = view, accent = view.accent }
+      return { view = v, accent = v.accent }
     elseif request.channel == "recovered" then
-      local view = M.build_alert_view("recovered", {
+      local v = M.build_alert_view("recovered", {
         latency_ms = 86,
         down_seconds = 320,
       })
-      return { view = view, accent = view.accent }
+      return { view = v, accent = v.accent }
+    elseif request.channel == "account_error" then
+      local v = M.build_alert_view("account_error", {
+        name = "主力 OAuth 账号",
+        status_label = "错误",
+        error_message = "上游返回限流或认证异常",
+      })
+      return { view = v, accent = v.accent }
+    elseif request.channel == "window_quota" then
+      local thr = tonumber(settings.window_warn_percent) or 85
+      local v = M.build_alert_view("window_quota", {
+        window_label = "5h",
+        used_percent = thr,
+        remaining_percent = math.max(0, 100 - thr),
+        remaining_seconds = 5400,
+      })
+      return { view = v, accent = v.accent }
     elseif request.channel == "quota" then
-      local view = M.build_alert_view("quota", {
+      local v = M.build_alert_view("quota", {
         balance = 5.2,
         threshold = tonumber(settings.low_balance_usd) or 10,
       })
-      return { view = view, accent = view.accent }
+      return { view = v, accent = v.accent }
     end
   end
   return nil
@@ -760,6 +1025,8 @@ end
 M.fmt_usd = fmt_usd
 M.fmt_tokens = fmt_tokens
 M.fmt_duration = fmt_duration
+M.fmt_reset_countdown = fmt_reset_countdown
 M.fmt_time = fmt_time
+M.compute_today_share = compute_today_share
 
 return M

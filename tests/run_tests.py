@@ -121,6 +121,7 @@ package.preload["island.http"] = function()
   return {
     request_async = function(opts, cb)
       assert(type(opts) == "table" and type(opts.url) == "string", "http.request_async 需要 url")
+      assert(not opts.url:find("/accounts/[^/]+/usage"), "严禁调用 /accounts/:id/usage 主动探测上游！")
       local rec = { opts = opts, cb = cb, cancelled = false }
       mock.requests[#mock.requests + 1] = rec
       local cancel_fn = function()
@@ -177,6 +178,18 @@ local ui = {
     assert(type(spec) == "table" and #spec >= 1 and #spec <= 8, "pager 页数需在 1..8")
     return { _type = "pager", spec = spec }
   end,
+  ring = function(v, opts)
+    assert(type(v) == "number" and v >= 0 and v <= 1, "ring 值须在 [0,1]: " .. tostring(v))
+    return { _type = "ring", value = v, opts = opts }
+  end,
+  gauge = function(v, opts)
+    assert(type(v) == "number" and v >= 0 and v <= 1, "gauge 值须在 [0,1]: " .. tostring(v))
+    return { _type = "gauge", value = v, opts = opts }
+  end,
+  progress = function(v, opts)
+    assert(type(v) == "number" and v >= 0 and v <= 1, "progress 值须在 [0,1]: " .. tostring(v))
+    return { _type = "progress", value = v, opts = opts }
+  end,
 }
 
 -- Mock island.prefs
@@ -218,6 +231,7 @@ local prefs = {
   dialog = pref_node("dialog"),
   collection = pref_node("collection"),
   entity_item = pref_node("entity_item"),
+  table = pref_node("table"),
 }
 
 island = {
@@ -225,13 +239,16 @@ island = {
   prefs = prefs,
   settings = {
     poll_interval = 60,
-    timeout_sec = 8,
-    fail_threshold = 1,
+    timeout_sec = 12,
+    fail_threshold = 2,
+    focus_account_id = 0,
+    window_warn_percent = 85,
     low_balance_usd = 10,
-    compact_metric = "balance",
+    compact_metric = "window",
     connection = {
       base_url = "https://sub2api.example.com",
       auth_mode = "email_password",
+      proxy_mode = "auto",
       email = "",
     },
   },
@@ -445,7 +462,7 @@ test("api.fetch_metrics 邮箱密码登录 + A/B 完整数据 + 401 refresh 重�
     elseif opts.url:find("/api/v1/admin/dashboard/snapshot%-v2") then
       error("轻量 /admin/dashboard/stats 成功时不应回退 snapshot-v2")
     elseif opts.url:find("/api/v1/admin/accounts") then
-      cb({ status = 200, body = '{"code":0,"data":{"total":2,"items":[{"id":1,"name":"claude-a","platform":"anthropic","type":"oauth","status":"error"},{"id":2,"name":"gpt-pro","platform":"openai","type":"oauth","status":"active","schedulable":true,"extra":{"five_hour_utilization":0.12,"seven_day_utilization":0.34}}]}}' })
+      cb({ status = 200, body = '{"code":0,"data":{"total":2,"items":[{"id":1,"name":"claude-a","platform":"anthropic","type":"oauth","status":"error"},{"id":2,"name":"gpt-pro","platform":"openai","type":"oauth","status":"active","schedulable":true,"extra":{"codex_5h_used_percent":12,"codex_5h_reset_after_seconds":3600,"codex_7d_used_percent":34,"codex_7d_reset_after_seconds":86400}}]}}' })
     else
       error("未预期 URL: " .. opts.url)
     end
@@ -470,7 +487,79 @@ test("api.fetch_metrics 邮箱密码登录 + A/B 完整数据 + 401 refresh 重�
   assert_eq(got.admin_stats.error_accounts, 1)
   assert_eq(got.accounts.items[1].status_key, "error") -- 异常账号优先排序
   assert_eq(got.accounts.items[2].name, "gpt-pro")
-  assert(got.accounts.items[2].window:find("5h 12%%"))
+  assert_eq(got.focus_account.id, 2) -- 自动选中启用中带 5h/7d 缓存的 OAuth 账号
+  assert_eq(got.focus_account.five_hour.used_percent, 12)
+  assert_eq(got.focus_account.five_hour.remaining_percent, 88)
+  assert_eq(got.focus_account.seven_day.used_percent, 34)
+  assert_eq(got.focus_account.seven_day.remaining_percent, 66)
+  assert(got.accounts.items[2].window:find("5h 剩88%%"))
+end)
+
+test("api.normalize_accounts_response 窗口过期自动归零与指定 focus_account_id", function()
+  local now_ts = 1798430000
+  local past_reset = os.date("!%Y-%m-%dT%H:%M:%SZ", now_ts - 600)
+  local future_reset = os.date("!%Y-%m-%dT%H:%M:%SZ", now_ts + 7200)
+  local summary, focus, missing = api.normalize_accounts_response({
+    total = 2,
+    items = {
+      {
+        id = 101,
+        name = "acct-expired",
+        platform = "openai",
+        type = "oauth",
+        status = "active",
+        schedulable = true,
+        extra = {
+          codex_5h_used_percent = 92,
+          codex_5h_reset_at = past_reset,
+          codex_7d_used_percent = 40,
+          codex_7d_reset_at = future_reset,
+        },
+      },
+      {
+        id = 102,
+        name = "acct-other",
+        platform = "anthropic",
+        type = "oauth",
+        status = "active",
+      },
+    },
+  }, 101, now_ts)
+  assert_eq(missing, nil)
+  assert_eq(focus.id, 101)
+  assert_eq(focus.five_hour.reset_done, true)
+  assert_eq(focus.five_hour.used_percent, 0)
+  assert_eq(focus.five_hour.remaining_percent, 100)
+  assert_eq(focus.seven_day.reset_done, false)
+  assert_eq(focus.seven_day.used_percent, 40)
+  assert_eq(focus.seven_day.remaining_percent, 60)
+  assert_eq(focus.seven_day.remaining_seconds, 7200)
+  assert_eq(#summary.brief_list, 2)
+
+  -- 未匹配 ID 返回 missing
+  local _, focus2, missing2 = api.normalize_accounts_response({ total = 1, items = { { id = 101, name = "a" } } }, 999, now_ts)
+  assert_eq(focus2, nil)
+  assert_eq(missing2, 999)
+end)
+
+test("view.compute_today_share 占比计算与除零保护", function()
+  local view = require "view"
+  local s1 = view.compute_today_share({
+    personal = { balance = 10 },
+    personal_usage = { today_actual_cost = 1.5, today_cost = 15, today_requests = 3 },
+    admin_stats = { today_actual_cost = 6.0, today_cost = 60, today_requests = 12 },
+  })
+  assert_eq(s1.has_personal, true)
+  assert_eq(s1.pct, 25)
+  assert_eq(s1.ratio, 0.25)
+
+  local s0 = view.compute_today_share({
+    personal = { balance = 10 },
+    personal_usage = { today_actual_cost = 0, today_cost = 0, today_requests = 0 },
+    admin_stats = { today_actual_cost = 0, today_cost = 0, today_requests = 0 },
+  })
+  assert_eq(s0.pct, 0)
+  assert_eq(s0.ratio, 0)
 end)
 
 test("api.fetch_metrics admin_key 模式 + 2FA 提示 + 403 降级", function()
@@ -593,6 +682,9 @@ test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知�
   mock.secrets["pw-slot"] = "secret-pass"
   island.settings.fail_threshold = 2
   island.settings.low_balance_usd = 20
+  island.settings.window_warn_percent = 85
+  island.settings.focus_account_id = 0
+  island.settings.compact_metric = "window"
   island.settings.connection = {
     base_url = "https://sub2api.example.com",
     auth_mode = "email_password",
@@ -614,11 +706,13 @@ test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知�
       local bal = (scenario == "ok_low") and 5.5 or 100.0
       cb({ status = 200, body = '{"code":0,"data":{"balance":' .. tostring(bal) .. ',"role":"admin"}}' })
     elseif opts.url:find("/api/v1/usage/dashboard/stats$", 1) then
-      cb({ status = 200, body = '{"code":0,"data":{"today_requests":1,"total_requests":10}}' })
+      cb({ status = 200, body = '{"code":0,"data":{"today_requests":3,"today_actual_cost":1.2,"today_cost":12,"total_requests":10}}' })
     elseif opts.url:find("/api/v1/admin/dashboard/stats$") then
-      cb({ status = 200, body = '{"code":0,"data":{"total_accounts":4,"normal_accounts":4,"error_accounts":0}}' })
+      cb({ status = 200, body = '{"code":0,"data":{"total_accounts":4,"normal_accounts":4,"error_accounts":0,"today_actual_cost":4.8,"today_cost":48,"today_requests":12}}' })
     elseif opts.url:find("/api/v1/admin/accounts") then
-      cb({ status = 200, body = '{"code":0,"data":{"total":0,"items":[]}}' })
+      local st = (scenario == "acct_err") and "error" or "active"
+      local u5 = (scenario == "win_high") and 88 or 12
+      cb({ status = 200, body = '{"code":0,"data":{"total":1,"items":[{"id":77,"name":"oauth-main","platform":"openai","type":"oauth","status":"' .. st .. '","schedulable":true,"extra":{"codex_5h_used_percent":' .. tostring(u5) .. ',"codex_5h_reset_after_seconds":3600,"codex_7d_used_percent":10,"codex_7d_reset_after_seconds":86400}}]}}' })
     end
   end
 
@@ -631,13 +725,16 @@ test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知�
   assert(mock.preview_fn ~= nil, "应注册 preview")
   assert(mock.prefs_spec and mock.prefs_spec.mount, "应注册 preferences.mount")
   assert_eq(#mock.alerts, 0, "初始正常不应告警")
+  assert_eq(mock.activities["main"].last_view.compact.leading._type, "ring", "默认收起态左侧应为进度环")
+  assert_eq(mock.activities["main"].last_view.compact.trailing.content, "剩88% · 7d 90%")
+  assert_eq(#mock.activities["main"].last_view.expanded.bottom.spec, 2, "展开态应为 2 页卡片布局")
 
   -- 第 1 次失败（未达阈值 2）：不告警，且保留上次正常界面（不切红屏）
   scenario = "down"
   mock.commands.refresh()
   assert_eq(#mock.alerts, 0, "第 1 次失败不应告警")
-  assert_eq(mock.activities["main"].last_view.compact.leading.name, "Check", "单次波动应保留正常状态图标")
-  assert_eq(mock.activities["main"].last_view.compact.trailing.content, "$100.00", "单次波动应保留上次正常余额显示")
+  assert_eq(mock.activities["main"].last_view.compact.leading._type, "ring", "单次波动应保留正常进度环")
+  assert_eq(mock.activities["main"].last_view.compact.trailing.content, "剩88% · 7d 90%", "单次波动应保留上次读数")
 
   -- 第 2 次失败（达到阈值 2）：触发一次 outage
   mock.commands.refresh()
@@ -656,14 +753,33 @@ test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知�
   assert_eq(mock.alerts[2].channel, "recovered")
   assert_eq(mock.alerts[3].channel, "quota")
 
-  -- 再次低余额轮询：不重复触发 quota
+  -- 主力号异常：触发一次 account_error，不重复触发
+  scenario = "acct_err"
   mock.commands.refresh()
-  assert_eq(#mock.alerts, 3, "持续低余额不应重复告警")
+  assert_eq(#mock.alerts, 4)
+  assert_eq(mock.alerts[4].channel, "account_error")
+  mock.commands.refresh()
+  assert_eq(#mock.alerts, 4, "持续主力号异常不应重复告警")
 
-  -- 测试 preview 返回所有渠道预览
+  -- 主力号恢复且 5h 达到 88% (>= 85%)：触发一次 window_quota，不重复触发
+  scenario = "win_high"
+  mock.commands.refresh()
+  assert_eq(#mock.alerts, 5)
+  assert_eq(mock.alerts[5].channel, "window_quota")
+  mock.commands.refresh()
+  assert_eq(#mock.alerts, 5, "持续窗口高占比不应重复告警")
+
+  -- 再次回到正常低用量：不重复触发旧告警
+  scenario = "ok_high"
+  mock.commands.refresh()
+  assert_eq(#mock.alerts, 5)
+
+  -- 测试 preview 返回全部 6 个渠道预览（1 activity + 5 alert）
   assert(mock.preview_fn({ kind = "activity", channel = "status" }) ~= nil)
   assert(mock.preview_fn({ kind = "alert", channel = "outage" }) ~= nil)
   assert(mock.preview_fn({ kind = "alert", channel = "recovered" }) ~= nil)
+  assert(mock.preview_fn({ kind = "alert", channel = "account_error" }) ~= nil)
+  assert(mock.preview_fn({ kind = "alert", channel = "window_quota" }) ~= nil)
   assert(mock.preview_fn({ kind = "alert", channel = "quota" }) ~= nil)
 
   -- 测试真实 island.forms 偏好页挂载与渲染全部 Tab

@@ -2,7 +2,7 @@
 ==IslandPlugin==
 @id sub2api-monitor
 @name Sub2API 监控
-@version 0.2.1
+@version 0.2.3
 @api 1
 @min_host 0.4.15
 @author NodeLane User
@@ -17,7 +17,7 @@ fail_threshold = { type = "slider", label = "离线告警阈值", description = 
 focus_account_id = { type = "number", label = "关注账号 ID", description = "填写账号管理中的数字 ID；填 0 自动选择首个启用中的 OAuth 账号", default = 0, min = 0, max = 999999, step = 1 }
 window_warn_percent = { type = "slider", label = "5h/7d 额度预警阈值", description = "主力号 5h 或 7d 已用占比达到该值时提醒，设为 0 关闭", default = 85, min = 0, max = 95, step = 5, unit = "%" }
 low_balance_usd = { type = "number", label = "低余额预警阈值", description = "个人余额低于该金额时提醒，设为 0 关闭", default = 10, min = 0, max = 100000, step = 1, unit = "USD" }
-compact_metric = { type = "select", label = "收起态显示指标", default = "window", options = [{ value = "window", label = "主力号 5h/7d" }, { value = "today_share", label = "今日个人/全站" }, { value = "balance", label = "个人余额" }, { value = "accounts", label = "上游账号数" }] }
+compact_metric = { type = "select", label = "收起态显示指标", default = "window", options = [{ value = "window", label = "主力号 7 天额度" }, { value = "today_share", label = "今日个人/全站" }, { value = "balance", label = "个人余额" }, { value = "accounts", label = "上游账号数" }] }
 connection = { type = "custom", label = "服务连接", default = { base_url = "", auth_mode = "email_password", proxy_mode = "auto", email = "" } }
 ==/Settings==
 ==Channels==

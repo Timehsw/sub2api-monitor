@@ -89,6 +89,63 @@ local function fmt_reset_countdown(sec)
   return "即将重置"
 end
 
+local function compact_week_countdown(window)
+  if not window or not window.reset_at then
+    return "—", false
+  end
+  local remaining = window.reset_at - os.time()
+  if remaining <= 0 then
+    return "已重置", true
+  end
+  local hours = math.floor(remaining / 3600)
+  if hours >= 24 then
+    return string.format("剩%dd%dh", math.floor(hours / 24), hours % 24), false
+  elseif hours > 0 then
+    return string.format("剩%dh", hours), false
+  end
+  return "剩<1h", false
+end
+
+-- 固定尺寸的数字笔画，不受系统字号或单行省略规则影响。
+-- 数字各占 4 DIP 宽，百分号占 6 DIP 宽，统一 8 DIP 高。
+local percent_glyphs = {
+  ["0"] = {{1,0,3,0,4,1,4,7,3,8,1,8,0,7,0,1,1,0}},
+  ["1"] = {{0,2,2,0,2,8}, {0,8,4,8}},
+  ["2"] = {{0,1,1,0,3,0,4,1,4,3,0,7,0,8,4,8}},
+  ["3"] = {{0,0,3,0,4,1,4,3,3,4,1,4}, {3,4,4,5,4,7,3,8,0,8}},
+  ["4"] = {{3,0,0,5,0,6,4,6}, {3,3,3,8}},
+  ["5"] = {{4,0,0,0,0,4,3,4,4,5,4,7,3,8,0,8}},
+  ["6"] = {{4,0,2,0,0,2,0,7,1,8,3,8,4,7,4,5,3,4,0,4}},
+  ["7"] = {{0,0,4,0,1,8}},
+  ["8"] = {{1,0,3,0,4,1,4,3,3,4,1,4,0,3,0,1,1,0}, {1,4,0,5,0,7,1,8,3,8,4,7,4,5,3,4}},
+  ["9"] = {{4,4,1,4,0,3,0,1,1,0,3,0,4,1,4,6,2,8,0,8}},
+  ["%"] = {{0,8,6,0}, {1,0,2,1,1,2,0,1,1,0}, {5,6,6,7,5,8,4,7,5,6}},
+  ["—"] = {{0,4,4,4}},
+}
+
+local function compact_percent_canvas(ui, color, remaining, key)
+  local label = remaining and string.format("%.0f%%", remaining) or "—"
+  local glyphs = remaining and {} or { label }
+  if remaining then
+    for glyph in label:gmatch(".") do glyphs[#glyphs + 1] = glyph end
+  end
+  local width = #glyphs * 4 + (#glyphs - 1) * 1.5 + (remaining and 2 or 0)
+  local scale_x = math.min(1, 17 / width)
+  return ui.canvas(width * scale_x + 2, 9, function(g)
+    local x = 0
+    for _, glyph in ipairs(glyphs) do
+      for _, stroke in ipairs(percent_glyphs[glyph]) do
+        local points = {}
+        for i = 1, #stroke, 2 do
+          points[#points + 1] = { 1 + scale_x * (x + stroke[i]), 1 + 0.875 * stroke[i + 1] }
+        end
+        g:path(points, { color = color, width = 1.15 })
+      end
+      x = x + 5.5
+    end
+  end, { key = key, transition = "none" })
+end
+
 local function fmt_time(ts)
   if type(ts) ~= "number" or ts <= 0 then
     return "尚未同步"
@@ -204,7 +261,7 @@ local function compute_today_share(state)
   }
 end
 
-local function resolve_visual_status(state, settings, C)
+local function resolve_visual_status(state, settings, C, weekly_only)
   if state.is_down or (state.health and state.health.ok == false) then
     return "Error", C.destructive, "down"
   end
@@ -225,7 +282,7 @@ local function resolve_visual_status(state, settings, C)
 
   local thr = tonumber(settings.window_warn_percent) or 85
   if thr > 0 and focus then
-    if (focus.five_hour and focus.five_hour.used_percent >= thr)
+    if (not weekly_only and focus.five_hour and focus.five_hour.used_percent >= thr)
       or (focus.seven_day and focus.seven_day.used_percent >= thr)
     then
       return "Warning", C.warning, "window_high"
@@ -285,9 +342,9 @@ local function build_compact(ui, C, state, settings, sym_name, sym_color, mode_t
     }, ui.symbol("Cloud", { key = "minimal-icon", color = sym_color })
   end
 
-  -- 主力号 5h/7d 模式（默认）：左环形进度 + 右剩余空间
-  if metric == "window" and focus and (focus.five_hour or focus.seven_day) then
-    if focus.status_key == "error" or focus.status_key == "warning" then
+  -- 默认收起态仅读取周额度，缺失时不回退到 5h 或余额。
+  if metric == "window" then
+    if mode_tag == "focus_error" then
       local bad_text = focus.status_key == "error" and "主力号错误" or "主力号限流"
       return {
         leading = ui.symbol("Warning", { key = "status-icon", color = sym_color, shrink = false }),
@@ -300,45 +357,38 @@ local function build_compact(ui, C, state, settings, sym_name, sym_color, mode_t
       }, ui.symbol("Warning", { key = "minimal-icon", color = sym_color })
     end
 
-    local primary = focus.five_hour or focus.seven_day
-    local _, ring_color = quota_tone_and_color(primary.used_percent, thr, C)
-    local ratio = clamp01(primary.remaining_percent / 100)
-    local text
-    if focus.five_hour and focus.seven_day then
-      text = string.format("剩%.0f%% · 7d %.0f%%", focus.five_hour.remaining_percent, focus.seven_day.remaining_percent)
-    elseif focus.five_hour then
-      text = string.format("5h 剩%.0f%%", focus.five_hour.remaining_percent)
-    else
-      text = string.format("7d 剩%.0f%%", focus.seven_day.remaining_percent)
+    local week = focus and focus.seven_day
+    local countdown, reset = compact_week_countdown(week)
+    local remaining = week and (reset and 100 or week.remaining_percent)
+    local ring_color = C.text.tertiary
+    if week then
+      local _, color = quota_tone_and_color(reset and 0 or week.used_percent, thr, C)
+      ring_color = color
     end
-    local ring = ui.ring(ratio, {
-      key = "status-ring",
-      frame = { w = 18, h = 18 },
-      width = 2.5,
-      cap = "round",
-      color = ring_color,
-    })
-    local min_ring = ui.ring(ratio, {
-      key = "minimal-ring",
-      frame = { w = 18, h = 18 },
-      width = 2.5,
-      cap = "round",
-      color = ring_color,
-    })
+    local ratio = remaining and clamp01(remaining / 100) or 0
+    local function week_ring(key)
+      return ui.ring(ratio, {
+        key = key,
+        frame = { w = 30, h = 30 },
+        width = 2,
+        cap = "flat",
+        color = ring_color,
+        center = compact_percent_canvas(ui, C.text.primary, remaining, key .. "-percent"),
+      })
+    end
     return {
-      leading = ring,
-      trailing = ui.text(text, {
+      leading = week_ring("status-ring"),
+      trailing = ui.text(countdown, {
         key = "compact-metric",
         style = "metric",
-        color = C.text.primary,
-        transition = "numeric",
+        color = countdown == "—" and C.text.secondary or C.text.primary,
       }),
       vertical = ui.vstack {
         spacing = 4, align = "center",
-        ui.ring(ratio, { key = "status-ring-v", frame = { w = 18, h = 18 }, width = 2.5, cap = "round", color = ring_color }),
-        ui.text(string.format("%.0f%%", primary.remaining_percent), { key = "compact-metric-v", style = "caption", color = ring_color }),
+        week_ring("status-ring-v"),
+        ui.text(countdown, { key = "compact-metric-v", style = "caption", color = C.text.secondary }),
       },
-    }, min_ring
+    }, week_ring("minimal-ring")
   end
 
   -- 其他指标模式
@@ -755,8 +805,9 @@ end
 function M.build_activity_view(state, settings, handlers)
   local ui = island.ui
   local C = ui.color
-  local sym_name, sym_color, mode_tag = resolve_visual_status(state, settings, C)
-  local compact, minimal = build_compact(ui, C, state, settings, sym_name, sym_color, mode_tag)
+  local sym_name, _, mode_tag = resolve_visual_status(state, settings, C)
+  local compact_sym, compact_color, compact_mode = resolve_visual_status(state, settings, C, true)
+  local compact, minimal = build_compact(ui, C, state, settings, compact_sym, compact_color, compact_mode)
 
   local refresh_btn = ui.button(
     ui.symbol("Refresh", { color = C.text.primary }),
@@ -834,8 +885,8 @@ function M.build_activity_view(state, settings, handlers)
     }
   end
 
-  local accent = (mode_tag == "down" and C.destructive)
-    or ((mode_tag == "auth" or mode_tag == "low_balance" or mode_tag == "focus_error" or mode_tag == "window_high") and C.warning)
+  local accent = (compact_mode == "down" and C.destructive)
+    or ((compact_mode == "auth" or compact_mode == "low_balance" or compact_mode == "focus_error" or compact_mode == "window_high") and C.warning)
     or C.positive
 
   local badge_surface = (mode_tag == "down" and "destructive")

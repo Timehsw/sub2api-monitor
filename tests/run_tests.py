@@ -182,6 +182,11 @@ local ui = {
     assert(type(v) == "number" and v >= 0 and v <= 1, "ring 值须在 [0,1]: " .. tostring(v))
     return { _type = "ring", value = v, opts = opts }
   end,
+  canvas = function(w, h, draw, opts)
+    local paths = {}
+    draw({ path = function(_, points, stroke) paths[#paths + 1] = { points = points, stroke = stroke } end })
+    return { _type = "canvas", w = w, h = h, paths = paths, opts = opts }
+  end,
   gauge = function(v, opts)
     assert(type(v) == "number" and v >= 0 and v <= 1, "gauge 值须在 [0,1]: " .. tostring(v))
     return { _type = "gauge", value = v, opts = opts }
@@ -758,7 +763,89 @@ test("api.fetch_metrics 严格串行单连接复用 + 超时单次重试 + 5xx �
   assert(#got2.warnings >= 1)
 end)
 
--- ==================== 3. init.lua 端到端状态机 & 真实 island.forms 测试 ====================
+-- ==================== 3. 收起态视图、init.lua 状态机与真实 island.forms ====================
+test("收起态仅显示周额度和紧凑重置倒计时", function()
+  local view = require "view"
+  local now = os.time()
+  local focus = {
+    status_key = "normal",
+    five_hour = { used_percent = 95, remaining_percent = 5 },
+    seven_day = { used_percent = 1, remaining_percent = 99, reset_at = now + 5 * 86400 + 6 * 3600 + 1800 },
+  }
+  local state = { configured = true, health = { ok = true }, focus_account = focus, personal = { balance = 100 } }
+  local settings = { compact_metric = "window", window_warn_percent = 85 }
+  local function build()
+    return view.build_activity_view(state, settings, {
+      on_refresh = function() end, on_open_settings = function() end, on_page = function() end,
+    })
+  end
+  local function check_face(ring, ratio, width)
+    assert_eq(ring._type, "ring")
+    assert_eq(ring.value, ratio)
+    local canvas = ring.opts.center
+    assert_eq(canvas._type, "canvas")
+    if width then assert_eq(canvas.w, width) end
+    assert(#canvas.paths > 0, "读数必须绘制笔画")
+    local inner_radius = 24 / 2 - ring.opts.width -- 预留顶部栏压缩空间
+    for _, path in ipairs(canvas.paths) do
+      local stroke_r = path.stroke.width / 2
+      for _, point in ipairs(path.points) do
+        local x, y = point[1], point[2]
+        assert(x >= stroke_r and x <= canvas.w - stroke_r)
+        assert(y >= stroke_r and y <= canvas.h - stroke_r)
+        local dx, dy = x - canvas.w / 2, y - canvas.h / 2
+        assert(math.sqrt(dx * dx + dy * dy) + stroke_r < inner_radius, "读数不能碰到圆环")
+      end
+    end
+    if ratio > 0 or width ~= 6 then
+      assert(#canvas.paths >= 4, "读数应同时包含数字与百分号的笔画")
+    end
+  end
+
+  local activity = build()
+  local compact = activity.compact
+  check_face(compact.leading, 0.99, 19)
+  assert_eq(compact.leading.opts.color, ui.color.positive, "5h 高占比不能染色周额度圆环")
+  assert_eq(activity.accent, ui.color.positive, "5h 高占比不能改变顶部强调色")
+  assert_eq(compact.trailing.content, "剩5d6h")
+  check_face(compact.vertical.spec[1], 0.99, 19)
+  assert_eq(compact.vertical.spec[2].content, "剩5d6h")
+  check_face(activity.minimal, 0.99, 19)
+  local cards = activity.expanded.bottom.spec[1].spec[1].spec
+  assert_eq(cards[1].spec.key, "card-5h")
+  assert_eq(cards[2].spec.key, "card-7d")
+  assert_eq(activity.expanded.leading.spec[1].name, "Warning", "展开态保留 5h 状态")
+
+  for remaining = 0, 100 do
+    focus.seven_day.remaining_percent = remaining
+    check_face(build().compact.leading, remaining / 100, remaining >= 10 and 19 or 13.5)
+  end
+  focus.seven_day.remaining_percent = 99
+  focus.seven_day.reset_at = now + 6 * 3600 + 1800
+  assert_eq(build().compact.trailing.content, "剩6h")
+  focus.seven_day.reset_at = now + 1200
+  assert_eq(build().compact.trailing.content, "剩<1h")
+  focus.seven_day.reset_at = now - 1
+  compact = build().compact
+  assert_eq(compact.trailing.content, "已重置")
+  check_face(compact.leading, 1, 19)
+  focus.seven_day.reset_at = nil
+  compact = build().compact
+  assert_eq(compact.trailing.content, "—")
+  check_face(compact.leading, 0.99, 19)
+
+  focus.seven_day = nil
+  compact = build().compact
+  assert_eq(compact.trailing.content, "—")
+  check_face(compact.leading, 0, 6)
+  assert_eq(#compact.leading.opts.center.paths, 1, "仅有 5h 数据时显示横线占位")
+
+  settings.compact_metric = "balance"
+  compact = build().compact
+  assert_eq(compact.trailing.content, "$100.00")
+  assert_eq(compact.leading.name, "Check", "其他收起指标也不显示 5h 预警色")
+end)
+
 test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知、低余额预警", function()
   reset_mock()
   mock.secrets["pw-slot"] = "secret-pass"
@@ -794,7 +881,7 @@ test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知�
     elseif opts.url:find("/api/v1/admin/accounts") then
       local st = (scenario == "acct_err") and "error" or "active"
       local u5 = (scenario == "win_high") and 88 or 12
-      cb({ status = 200, body = '{"code":0,"data":{"total":1,"items":[{"id":77,"name":"oauth-main","platform":"openai","type":"oauth","status":"' .. st .. '","schedulable":true,"extra":{"codex_5h_used_percent":' .. tostring(u5) .. ',"codex_5h_reset_after_seconds":3600,"codex_7d_used_percent":10,"codex_7d_reset_after_seconds":86400}}]}}' })
+      cb({ status = 200, body = '{"code":0,"data":{"total":1,"items":[{"id":77,"name":"oauth-main","platform":"openai","type":"oauth","status":"' .. st .. '","schedulable":true,"extra":{"codex_5h_used_percent":' .. tostring(u5) .. ',"codex_5h_reset_after_seconds":3600,"codex_7d_used_percent":10,"codex_7d_reset_after_seconds":88500}}]}}' })
     end
   end
 
@@ -808,7 +895,8 @@ test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知�
   assert(mock.prefs_spec and mock.prefs_spec.mount, "应注册 preferences.mount")
   assert_eq(#mock.alerts, 0, "初始正常不应告警")
   assert_eq(mock.activities["main"].last_view.compact.leading._type, "ring", "默认收起态左侧应为进度环")
-  assert_eq(mock.activities["main"].last_view.compact.trailing.content, "剩88% · 7d 90%")
+  assert_eq(mock.activities["main"].last_view.compact.leading.value, 0.9)
+  assert_eq(mock.activities["main"].last_view.compact.trailing.content, "剩1d0h")
   assert_eq(#mock.activities["main"].last_view.expanded.bottom.spec, 2, "展开态应为 2 页卡片布局")
 
   -- 第 1 次失败（未达阈值 2）：不告警，且保留上次正常界面（不切红屏）
@@ -816,7 +904,7 @@ test("init.lua 状态机：连续失败阈值、防重复告警、恢复通知�
   mock.commands.refresh()
   assert_eq(#mock.alerts, 0, "第 1 次失败不应告警")
   assert_eq(mock.activities["main"].last_view.compact.leading._type, "ring", "单次波动应保留正常进度环")
-  assert_eq(mock.activities["main"].last_view.compact.trailing.content, "剩88% · 7d 90%", "单次波动应保留上次读数")
+  assert_eq(mock.activities["main"].last_view.compact.trailing.content, "剩1d0h", "单次波动应保留上次窗口")
 
   -- 第 2 次失败（达到阈值 2）：触发一次 outage
   mock.commands.refresh()

@@ -432,7 +432,10 @@ local function refresh_jwt(group, base_url, timeout_ms, auth_cache, route, cb)
   end)
 end
 
-local function request_authed_json(group, cfg, auth_cache, path, cb, retried)
+local function request_authed_json(group, cfg, auth_cache, path, cb, auth_retried, net_retried)
+  if group and group.is_cancelled() then
+    return
+  end
   local url = cfg.base_url .. path
   local headers = build_auth_headers(cfg.auth_mode, auth_cache, cfg.admin_key)
   local opts = apply_proxy_opt({
@@ -445,21 +448,26 @@ local function request_authed_json(group, cfg, auth_cache, path, cb, retried)
   }, cfg.active_route)
   do_request(group, opts, function(reply, err)
     local data, kind, msg, status = unwrap_api_response(reply, err)
-    if kind == "unauthorized" and cfg.auth_mode == "email_password" and not retried then
+    if kind == "unauthorized" and cfg.auth_mode == "email_password" and not auth_retried then
       -- 先尝试 refresh_token；失败则重新用邮箱密码登录一次并重放请求
       refresh_jwt(group, cfg.base_url, cfg.timeout_ms, auth_cache, cfg.active_route, function(ok)
         if ok then
-          request_authed_json(group, cfg, auth_cache, path, cb, true)
+          request_authed_json(group, cfg, auth_cache, path, cb, true, net_retried)
         else
           login_with_password(group, cfg.base_url, cfg.timeout_ms, cfg.email, cfg.password, auth_cache, cfg.active_route, function(lok, lerr)
             if lok then
-              request_authed_json(group, cfg, auth_cache, path, cb, true)
+              request_authed_json(group, cfg, auth_cache, path, cb, true, net_retried)
             else
               cb(nil, "unauthorized", lerr or "重新登录失败", 401)
             end
           end)
         end
       end)
+      return
+    end
+    if kind == "network" and not net_retried then
+      -- 串行队列内单次网络/超时抖动补重试 1 次（仍保持单在途请求）
+      request_authed_json(group, cfg, auth_cache, path, cb, auth_retried, true)
       return
     end
     cb(data, kind, msg, status)
@@ -837,32 +845,39 @@ local function fetch_all_data(group, cfg, auth_cache, health, cb)
     warnings = {},
   }
 
-  local tasks = {}
-  local pending = 0
+  local steps = {}
   local finished = false
 
-  local function check_done()
-    if finished or pending > 0 then
+  local function finish()
+    if finished then
       return
     end
     finished = true
     cb(result)
   end
 
-  local function add_task(path, handler)
-    pending = pending + 1
-    tasks[#tasks + 1] = { path = path, handler = handler }
+  local function add_get(path, handler)
+    steps[#steps + 1] = function(next_step)
+      request_authed_json(group, cfg, auth_cache, path, function(data, kind, msg, status)
+        local abort = handler(data, kind, msg, status)
+        if abort or kind == "outage" or result.auth_error then
+          finish()
+          return
+        end
+        next_step()
+      end, false, false)
+    end
   end
 
   if cfg.auth_mode == "email_password" then
-    add_task("/api/v1/auth/me", function(data, kind, msg)
+    add_get("/api/v1/auth/me", function(data, kind, msg)
       if kind then
         if kind == "unauthorized" then
           result.auth_error = msg or "登录认证失效"
-        else
-          result.warnings[#result.warnings + 1] = "个人账户: " .. tostring(msg)
+          return true
         end
-        return
+        result.warnings[#result.warnings + 1] = "个人账户: " .. tostring(msg)
+        return false
       end
       if type(data) == "table" then
         result.personal = {
@@ -874,16 +889,17 @@ local function fetch_all_data(group, cfg, auth_cache, health, cb)
           email = tostring(data.email or ""),
         }
       end
+      return false
     end)
 
-    add_task("/api/v1/usage/dashboard/stats", function(data, kind, msg)
+    add_get("/api/v1/usage/dashboard/stats", function(data, kind, msg)
       if kind then
         if kind == "unauthorized" then
           result.auth_error = result.auth_error or msg
-        else
-          result.warnings[#result.warnings + 1] = "个人用量: " .. tostring(msg)
+          return true
         end
-        return
+        result.warnings[#result.warnings + 1] = "个人用量: " .. tostring(msg)
+        return false
       end
       if type(data) == "table" then
         result.personal_usage = {
@@ -902,6 +918,7 @@ local function fetch_all_data(group, cfg, auth_cache, health, cb)
           total_api_keys = to_num(data.total_api_keys, 0),
         }
       end
+      return false
     end)
   else
     result.personal = { mode = "admin_key_only" }
@@ -938,77 +955,92 @@ local function fetch_all_data(group, cfg, auth_cache, health, cb)
     }
   end
 
-  -- 优先调用轻量级 /api/v1/admin/dashboard/stats，失败时回退 snapshot-v2
-  pending = pending + 1
-  request_authed_json(group, cfg, auth_cache, "/api/v1/admin/dashboard/stats", function(data, kind, msg)
-    if not kind then
-      local parsed = parse_admin_stats(data)
-      if parsed then
-        result.admin_stats = parsed
-        pending = pending - 1
-        check_done()
+  -- 优先调用轻量级 /api/v1/admin/dashboard/stats；非 401/403/outage 失败时串行回退 snapshot-v2
+  steps[#steps + 1] = function(next_step)
+    request_authed_json(group, cfg, auth_cache, "/api/v1/admin/dashboard/stats", function(data, kind, msg)
+      if not kind then
+        local parsed = parse_admin_stats(data)
+        if parsed then
+          result.admin_stats = parsed
+          next_step()
+          return
+        end
+      end
+      if kind == "unauthorized" then
+        result.auth_error = result.auth_error or msg
+        finish()
+        return
+      elseif kind == "outage" then
+        result.warnings[#result.warnings + 1] = "全站统计: " .. tostring(msg)
+        finish()
+        return
+      elseif kind == "forbidden" then
+        result.warnings[#result.warnings + 1] = "当前账号无管理员全站统计权限"
+        next_step()
         return
       end
-    end
-    if kind == "unauthorized" then
-      result.auth_error = result.auth_error or msg
-      pending = pending - 1
-      check_done()
-      return
-    elseif kind == "forbidden" then
-      result.warnings[#result.warnings + 1] = "当前账号无管理员全站统计权限"
-      pending = pending - 1
-      check_done()
-      return
-    end
-    request_authed_json(group, cfg, auth_cache,
-      "/api/v1/admin/dashboard/snapshot-v2?include_stats=true&include_trend=false&include_model_stats=false",
-      function(sdata, skind, smsg)
-        if skind then
-          if skind == "unauthorized" then
-            result.auth_error = result.auth_error or smsg
-          elseif skind == "forbidden" then
-            result.warnings[#result.warnings + 1] = "当前账号无管理员全站统计权限"
+      request_authed_json(group, cfg, auth_cache,
+        "/api/v1/admin/dashboard/snapshot-v2?include_stats=true&include_trend=false&include_model_stats=false",
+        function(sdata, skind, smsg)
+          if skind then
+            if skind == "unauthorized" then
+              result.auth_error = result.auth_error or smsg
+              finish()
+              return
+            elseif skind == "outage" then
+              result.warnings[#result.warnings + 1] = "全站统计: " .. tostring(smsg)
+              finish()
+              return
+            elseif skind == "forbidden" then
+              result.warnings[#result.warnings + 1] = "当前账号无管理员全站统计权限"
+            else
+              result.warnings[#result.warnings + 1] = "全站统计: " .. tostring(smsg)
+            end
           else
-            result.warnings[#result.warnings + 1] = "全站统计: " .. tostring(smsg)
+            local parsed = parse_admin_stats(sdata)
+            if parsed then
+              result.admin_stats = parsed
+            else
+              result.warnings[#result.warnings + 1] = "全站统计: 响应缺少 stats 字段"
+            end
           end
-        else
-          local parsed = parse_admin_stats(sdata)
-          if parsed then
-            result.admin_stats = parsed
-          else
-            result.warnings[#result.warnings + 1] = "全站统计: 响应缺少 stats 字段"
-          end
-        end
-        pending = pending - 1
-        check_done()
-      end, false)
-  end, false)
+          next_step()
+        end, false, false)
+    end, false, false)
+  end
 
-  add_task("/api/v1/admin/accounts?page=1&page_size=50", function(data, kind, msg)
+  add_get("/api/v1/admin/accounts?page=1&page_size=50", function(data, kind, msg)
     if kind then
       if kind == "unauthorized" then
         result.auth_error = result.auth_error or msg
+        return true
       elseif kind ~= "forbidden" then
         result.warnings[#result.warnings + 1] = "账号池: " .. tostring(msg)
       end
-      return
+      return false
     end
     local summary, focus, missing_id = normalize_accounts_response(data, cfg.focus_account_id, os.time())
     result.accounts = summary
     result.focus_account = focus
     result.focus_missing_id = missing_id
+    return false
   end)
 
-  for i = 1, #tasks do
-    local t = tasks[i]
-    request_authed_json(group, cfg, auth_cache, t.path, function(data, kind, msg, status)
-      t.handler(data, kind, msg, status)
-      pending = pending - 1
-      check_done()
-    end, false)
+  local idx = 0
+  local function run_next()
+    if finished or (group and group.is_cancelled()) then
+      return
+    end
+    idx = idx + 1
+    local step = steps[idx]
+    if not step then
+      finish()
+      return
+    end
+    step(run_next)
   end
-  check_done()
+
+  run_next()
 end
 
 --- 执行一次完整检测与额度拉取

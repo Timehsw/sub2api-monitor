@@ -4,11 +4,13 @@
 
 ## 交付安装包
 
-- [sub2api-monitor-0.2.0.island](dist/sub2api-monitor-0.2.0.island)（已按 NodeLane Island `v0.5.0` 规范完成 Ed25519 签名与验签）
+- [sub2api-monitor-0.2.1.island](dist/sub2api-monitor-0.2.1.island)（已按 NodeLane Island `v0.5.0` 规范完成 Ed25519 签名与验签）
 
-## 核心特性（v0.2.0）
+## 核心特性（v0.2.1）
 
-- **100% 仅读 Sub2API 自身接口，零上游探测**：仅调用 `/health`、`/api/v1/auth/me`、`/api/v1/usage/dashboard/stats`、`/api/v1/admin/dashboard/stats`（回退 `snapshot-v2`）与 `/api/v1/admin/accounts`。**绝不调用 `/accounts/:id/usage`**，不会触发对上游账号的额外探测或增加封号风险。
+- **低负载友好、零上游探测**：
+  - 仅调用 `/health`、`/api/v1/auth/me`、`/api/v1/usage/dashboard/stats`、`/api/v1/admin/dashboard/stats`（回退 `snapshot-v2`）与 `/api/v1/admin/accounts`。**绝不调用 `/accounts/:id/usage`**，不会触发对上游账号的额外探测或增加封号风险。
+  - 所有业务接口改为**严格串行队列（同一时刻最多 1 条在途请求）**，充分复用 Keep-Alive 连接，避免触发服务器/NGINX 并发建连限速；单子接口偶发超时自动补重试 1 次，默认每 **300 秒（5 分钟）**低频自动轮询，急用可随时点击刷新。
 - **双 270° 仪表环 + 消费占比卡片**：
   - 收起态默认用彩色 `ui.ring` 进度环展示主力号 `5h` 剩余空间及 `7d` 读数；
   - 展开态第 1 页「主力号额度」：双 270° 仪表环展示 `5h` / `7d` 剩余百分比与重置倒计时（窗口过期自动归零）；
@@ -17,7 +19,7 @@
 
 ## 安装方式
 
-1. 直接将 `dist/sub2api-monitor-0.2.0.island` **拖到桌面灵动岛或偏好设置窗口**（或双击该文件），确认后完成安装。
+1. 直接将 `dist/sub2api-monitor-0.2.1.island` **拖到桌面灵动岛或偏好设置窗口**（或双击该文件），确认后完成安装。
 2. 点击灵动岛展开体右上角的「设置」图标（或托盘 →「已安装插件」→「Sub2API 监控」）。
 3. 进入「**连接与凭据**」→ 点击「**服务连接与认证**」，填写你的 Sub2API 服务地址和凭据：
    - **邮箱 + 密码（推荐）**：同时获取个人余额/今日占比与全站总览/主力号 `5h/7d`，支持 `401` 自动续签与重登。
@@ -40,6 +42,6 @@
 python tests/run_tests.py
 
 # 重新打包并验签（签名种子持久化于 %LOCALAPPDATA%\Island\dev-keys\sub2api-monitor.seed）
-node scripts/pack-island.mjs plugins/sub2api-monitor dist/sub2api-monitor-0.2.0.island
-node scripts/verify-island.mjs dist/sub2api-monitor-0.2.0.island
+node scripts/pack-island.mjs plugins/sub2api-monitor dist/sub2api-monitor-0.2.1.island
+node scripts/verify-island.mjs dist/sub2api-monitor-0.2.1.island
 ```

@@ -238,7 +238,7 @@ island = {
   ui = ui,
   prefs = prefs,
   settings = {
-    poll_interval = 60,
+    poll_interval = 300,
     timeout_sec = 12,
     fail_threshold = 2,
     focus_account_id = 0,
@@ -674,6 +674,88 @@ test("api.fetch_metrics auto 路由直连超时后自动回退系统代理 + sna
     assert_eq(rt, "system", "业务请求应复用健康检查走通的 system 路由")
   end
   assert_eq(got.admin_stats.total_accounts, 8)
+end)
+
+test("api.fetch_metrics 严格串行单连接复用 + 超时单次重试 + 5xx 短路", function()
+  -- 1. 延迟异步队列验证 max_in_flight == 1，以及 /api/v1/auth/me 首次超时后重试成功
+  local pending_cbs = {}
+  local in_flight = 0
+  local max_in_flight = 0
+  local me_attempts = 0
+  local req_order = {}
+
+  mock.http_handler = function(opts, cb)
+    in_flight = in_flight + 1
+    if in_flight > max_in_flight then max_in_flight = in_flight end
+    req_order[#req_order + 1] = opts.url
+    pending_cbs[#pending_cbs + 1] = function()
+      in_flight = in_flight - 1
+      if opts.url:find("/health$", 1) then
+        cb({ status = 200, body = '{"status":"ok"}' })
+      elseif opts.url:find("/api/v1/auth/login$", 1) then
+        cb({ status = 200, body = '{"code":0,"data":{"access_token":"tok"}}' })
+      elseif opts.url:find("/api/v1/auth/me$", 1) then
+        me_attempts = me_attempts + 1
+        if me_attempts == 1 then
+          cb(nil, "timeout")
+        else
+          cb({ status = 200, body = '{"code":0,"data":{"balance":88.5,"role":"admin"}}' })
+        end
+      elseif opts.url:find("/api/v1/usage/dashboard/stats$", 1) then
+        cb({ status = 200, body = '{"code":0,"data":{"today_actual_cost":1.0,"today_cost":10,"today_requests":2}}' })
+      elseif opts.url:find("/api/v1/admin/dashboard/stats$") then
+        cb({ status = 200, body = '{"code":0,"data":{"total_accounts":1,"normal_accounts":1,"error_accounts":0,"today_actual_cost":2.0}}' })
+      elseif opts.url:find("/api/v1/admin/accounts") then
+        cb({ status = 200, body = '{"code":0,"data":{"total":0,"items":[]}}' })
+      end
+    end
+  end
+
+  local got
+  api.fetch_metrics({
+    base_url = "https://sub2api.example.com",
+    auth_mode = "email_password",
+    email = "admin@example.com",
+    password = "pw",
+    timeout_ms = 12000,
+  }, {}, function(res) got = res end)
+
+  local guard = 0
+  while #pending_cbs > 0 do
+    guard = guard + 1
+    assert(guard < 30, "异步回调队列未收敛")
+    local fn = table.remove(pending_cbs, 1)
+    fn()
+  end
+
+  assert_eq(max_in_flight, 1, "任意时刻最多只允许 1 条在途 HTTP 请求")
+  assert_eq(me_attempts, 2, "auth/me 首次超时应自动补重试 1 次")
+  assert_eq(got.healthy, true)
+  assert_eq(got.personal.balance, 88.5)
+  assert_eq(#got.warnings, 0)
+
+  -- 2. 中途遇到 HTTP 502（outage）应立即短路，不再请求后续子接口
+  local short_urls = {}
+  mock.http_handler = function(opts, cb)
+    short_urls[#short_urls + 1] = opts.url
+    if opts.url:find("/health$", 1) then
+      cb({ status = 200, body = '{"status":"ok"}' })
+    elseif opts.url:find("/api/v1/auth/me$", 1) then
+      cb({ status = 502, body = "<html>502 Bad Gateway</html>" })
+    else
+      error("遇到 5xx 后不应继续请求后续接口: " .. opts.url)
+    end
+  end
+  local got2
+  api.fetch_metrics({
+    base_url = "https://sub2api.example.com",
+    auth_mode = "email_password",
+    email = "admin@example.com",
+    password = "pw",
+    timeout_ms = 12000,
+  }, { base_url = "https://sub2api.example.com", email = "admin@example.com", access_token = "cached" }, function(res) got2 = res end)
+  assert_eq(#short_urls, 2, "5xx 短路后应只发出 health 与 auth/me")
+  assert(#got2.warnings >= 1)
 end)
 
 -- ==================== 3. init.lua 端到端状态机 & 真实 island.forms 测试 ====================

@@ -2,7 +2,7 @@
 ==IslandPlugin==
 @id sub2api-monitor
 @name Sub2API 监控
-@version 0.2.0
+@version 0.2.1
 @api 1
 @min_host 0.4.15
 @author NodeLane User
@@ -11,7 +11,7 @@
 @tags AI 效率 系统
 ==/IslandPlugin==
 ==Settings==
-poll_interval = { type = "slider", label = "检测间隔", description = "每隔多少秒检测一次服务健康与额度", default = 60, min = 15, max = 600, step = 15, unit = "秒" }
+poll_interval = { type = "slider", label = "检测间隔", description = "每隔多少秒自动检测一次（降低频率可减轻服务器负担，急用可随时手动刷新）", default = 300, min = 60, max = 3600, step = 30, unit = "秒" }
 timeout_sec = { type = "slider", label = "请求超时", default = 12, min = 5, max = 30, step = 1, unit = "秒" }
 fail_threshold = { type = "slider", label = "离线告警阈值", description = "连续失败多少次后触发停电/离线告警", default = 2, min = 1, max = 5, step = 1, unit = "次" }
 focus_account_id = { type = "number", label = "关注账号 ID", description = "填写账号管理中的数字 ID；填 0 自动选择首个启用中的 OAuth 账号", default = 0, min = 0, max = 999999, step = 1 }
@@ -290,8 +290,8 @@ local function schedule_polling()
     poll_handle:cancel()
     poll_handle = nil
   end
-  local sec = tonumber(island.settings.poll_interval) or 60
-  if sec < 15 then sec = 15 end
+  local sec = tonumber(island.settings.poll_interval) or 300
+  if sec < 60 then sec = 60 end
   last_poll_interval = sec
   poll_handle = island.every(math.floor(sec * 1000), refresh_now)
 end
@@ -350,8 +350,8 @@ last_focus_account_id = initial_cfg.focus_account_id
 island.on("settings", function()
   local new_cfg = read_connection_cfg()
   local new_key = connection_signature(new_cfg)
-  local new_interval = tonumber(island.settings.poll_interval) or 60
-  if new_interval < 15 then new_interval = 15 end
+  local new_interval = tonumber(island.settings.poll_interval) or 300
+  if new_interval < 60 then new_interval = 60 end
 
   if new_interval ~= last_poll_interval then
     schedule_polling()
